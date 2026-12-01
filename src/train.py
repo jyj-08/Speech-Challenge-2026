@@ -1,9 +1,9 @@
 """Main training and evaluation pipeline for tactical speech recognition.
 
-Integrates data loading, degradation, preprocessing, LoRA modeling, and training.
-Supports YAML configuration, multilingual (English / Korean) Whisper binding,
-reproducible experiment tracking, and fast dry-runs via max_steps.
-Supports flexible LoRA hyperparameters (rank, alpha, target modules) for ablation studies.
+Supports both encoder-decoder Whisper models and Speech-LLM Qwen3-ASR models
+(with 4-bit NF4 QLoRA, gradient accumulation, and gradient checkpointing for Colab T4 16GB).
+Integrates data loading, battlefield degradation, preprocessing, evaluation (WER/CER/Normalized CER),
+and reproducible experiment configuration via YAML.
 """
 
 import argparse
@@ -34,6 +34,7 @@ def train_whisper(
     data_collator: Any,
     output_dir: str = "./checkpoints/tactical_whisper",
     batch_size: int = 4,
+    gradient_accumulation_steps: int = 1,
     learning_rate: float = 1e-3,
     num_train_epochs: int = 2,
     max_steps: int = -1,
@@ -54,6 +55,7 @@ def train_whisper(
     training_args = Seq2SeqTrainingArguments(
         output_dir=output_dir,
         per_device_train_batch_size=batch_size,
+        gradient_accumulation_steps=gradient_accumulation_steps,
         learning_rate=learning_rate,
         num_train_epochs=num_train_epochs,
         max_steps=max_steps,
@@ -72,9 +74,95 @@ def train_whisper(
     )
 
     step_info = f"Max Steps: {max_steps}" if max_steps > 0 else f"Epochs: {num_train_epochs}"
-    log(f"Starting model training ({step_info}, Batch Size: {batch_size}, FP16: {use_fp16})...")
+    log(
+        f"Starting Whisper training ({step_info}, Batch Size: {batch_size}, "
+        f"Grad Accum: {gradient_accumulation_steps}, FP16: {use_fp16})..."
+    )
     trainer.train()
-    log("Model fine-tuning finished successfully!")
+    log("Whisper fine-tuning finished successfully!")
+    return trainer
+
+
+def train_qwen3_asr(
+    model: Any,
+    processor: Any,
+    train_dataset: Any,
+    data_collator: Any,
+    output_dir: str = "./checkpoints/tactical_qwen3_korean",
+    batch_size: int = 2,
+    gradient_accumulation_steps: int = 8,
+    learning_rate: float = 2e-4,
+    num_train_epochs: int = 2,
+    max_steps: int = -1,
+    logging_steps: int = 5,
+    fp16: Optional[bool] = True,
+    bnb_4bit_compute_dtype: str = "auto",
+    use_4bit: bool = True,
+    gradient_checkpointing: bool = True,
+    logger: Optional[Any] = None,
+) -> Any:
+    """Configure Hugging Face Trainer and run QLoRA/LoRA SFT for Qwen3-ASR."""
+    import torch
+    from transformers import Trainer, TrainingArguments
+    from src.model import align_audio_input_dtype, resolve_compute_dtype
+
+    log = logger.info if logger else print
+    cuda_available = torch.cuda.is_available()
+    compute_dtype = resolve_compute_dtype(bnb_4bit_compute_dtype)
+
+    use_bf16 = cuda_available and compute_dtype == torch.bfloat16
+    use_fp16 = cuda_available and not use_bf16 and (True if fp16 is None else bool(fp16))
+
+    optim_name = "paged_adamw_8bit" if (use_4bit and cuda_available) else "adamw_torch"
+
+    class CastFloatInputsTrainer(Trainer):
+        def _prepare_inputs(self, inputs):
+            prepared = super()._prepare_inputs(inputs)
+            return align_audio_input_dtype(self.model, prepared)
+
+    log("Configuring Qwen3-ASR TrainingArguments...")
+    training_kwargs: Dict[str, Any] = dict(
+        output_dir=output_dir,
+        per_device_train_batch_size=batch_size,
+        gradient_accumulation_steps=gradient_accumulation_steps,
+        learning_rate=learning_rate,
+        num_train_epochs=num_train_epochs,
+        max_steps=max_steps,
+        logging_steps=logging_steps,
+        remove_unused_columns=False,
+        label_names=["labels"],
+        fp16=use_fp16,
+        bf16=use_bf16,
+        optim=optim_name,
+        gradient_checkpointing=gradient_checkpointing,
+        save_strategy="epoch",
+        save_total_limit=2,
+        report_to="none",
+    )
+    if gradient_checkpointing:
+        training_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+
+    training_args = TrainingArguments(**training_kwargs)
+
+    trainer = CastFloatInputsTrainer(
+        args=training_args,
+        model=model,
+        train_dataset=train_dataset,
+        data_collator=data_collator,
+    )
+
+    step_info = f"Max Steps: {max_steps}" if max_steps > 0 else f"Epochs: {num_train_epochs}"
+    log(
+        f"Starting Qwen3-ASR training ({step_info}, Batch Size: {batch_size}, "
+        f"Grad Accum: {gradient_accumulation_steps}, FP16: {use_fp16}, BF16: {use_bf16}, Optim: {optim_name})..."
+    )
+    trainer.train()
+
+    os.makedirs(output_dir, exist_ok=True)
+    model.save_pretrained(output_dir)
+    if processor is not None:
+        processor.save_pretrained(output_dir)
+    log(f"Qwen3-ASR adapter & processor saved to: {output_dir}")
     return trainer
 
 
@@ -92,6 +180,10 @@ def _resolve_eval_metrics(primary_metric: str, language: Optional[str]) -> List[
 
 def run_pipeline(
     model_id: str = "openai/whisper-small",
+    model_family: Optional[str] = None,
+    use_4bit: bool = False,
+    bnb_4bit_quant_type: str = "nf4",
+    bnb_4bit_compute_dtype: str = "auto",
     dataset_name: str = "openslr/librispeech_asr",
     subset: Optional[str] = "clean",
     split: Optional[str] = "validation[:50]",
@@ -110,9 +202,11 @@ def run_pipeline(
     epochs: int = 2,
     max_steps: int = -1,
     batch_size: int = 4,
+    gradient_accumulation_steps: int = 1,
     learning_rate: float = 1e-3,
     logging_steps: int = 5,
     fp16: Optional[bool] = None,
+    gradient_checkpointing: bool = False,
     seed: int = 42,
     skip_zero_shot: bool = False,
     lora_r: int = 8,
@@ -121,6 +215,7 @@ def run_pipeline(
     lora_dropout: float = 0.05,
     lora_bias: str = "none",
     eval_metric: str = "wer",
+    max_new_tokens: int = 256,
     logger: Optional[Any] = None,
 ) -> Dict[str, float]:
     """Run full end-to-end tactical speech recognition training and evaluation pipeline."""
@@ -134,18 +229,25 @@ def run_pipeline(
     from src.model import (
         configure_whisper_language,
         get_default_device,
-        load_whisper_model_and_processor,
+        is_qwen3_asr_family,
+        load_asr_model_and_processor,
         setup_lora_model,
     )
     from src.preprocess import (
+        DataCollatorForQwen3ASRFinetuning,
         DataCollatorSpeechSeq2SeqWithPadding,
         TacticalAudioDegrader,
+        prepare_dataset_for_qwen3_asr,
         prepare_dataset_for_whisper,
     )
 
     device = get_default_device()
+    is_qwen3 = is_qwen3_asr_family(model_family, model_id)
+    effective_family = "qwen3_asr" if is_qwen3 else "whisper"
+
     logger.info(
-        f"Executing pipeline on device: {device} | Language: {language or 'auto'} | Task: {task}"
+        f"Executing pipeline | Family: {effective_family} | Device: {device} | "
+        f"4-bit: {use_4bit} | Language: {language or 'auto'} | Task: {task}"
     )
 
     # 1. Download and load raw clean dataset (Hub or local files)
@@ -187,13 +289,24 @@ def run_pipeline(
             raw_eval_dataset if raw_eval_dataset is not None else raw_train_dataset
         )
 
-    # 3. Load base model and processor (with explicit language/task binding)
-    model, processor = load_whisper_model_and_processor(
-        model_id=model_id, device=device, language=language, task=task
+    # 3. Load base model and processor
+    model, processor = load_asr_model_and_processor(
+        model_id=model_id,
+        device=device,
+        language=language,
+        task=task,
+        model_family=effective_family,
+        use_4bit=use_4bit,
+        bnb_4bit_quant_type=bnb_4bit_quant_type,
+        bnb_4bit_compute_dtype=bnb_4bit_compute_dtype,
     )
 
     eval_metrics_list = _resolve_eval_metrics(eval_metric, language)
-    primary_key = "cer" if (language and language.lower() in ("korean", "ko") and eval_metric == "cer") else eval_metrics_list[0]
+    primary_key = (
+        "cer"
+        if (language and language.lower() in ("korean", "ko") and eval_metric == "cer")
+        else eval_metrics_list[0]
+    )
 
     # 4. Zero-shot baseline evaluation
     zero_shot_scores: Optional[Dict[str, float]] = None
@@ -207,6 +320,8 @@ def run_pipeline(
             metrics=eval_metrics_list,
             language=language,
             task=task,
+            model_family=effective_family,
+            max_new_tokens=max_new_tokens,
             desc="Zero-shot Evaluation",
             logger=logger,
         )
@@ -218,24 +333,35 @@ def run_pipeline(
             logger.info(f"[Reference]:  {zero_records[0]['reference']}")
             logger.info(f"[Prediction]: {zero_records[0]['prediction']}")
 
-    # 5. Preprocess dataset for Whisper (Mel-spectrogram & Token IDs)
-    logger.info("\n--- [Step 2] Dataset Preprocessing for Whisper Training ---")
-    prepared_dataset = prepare_dataset_for_whisper(
-        tactical_train_dataset,
-        processor=processor,
-        language=language,
-        task=task,
-        normalize_text=normalize_text,
-    )
-    data_collator = DataCollatorSpeechSeq2SeqWithPadding(processor=processor)
+    # 5. Preprocess dataset according to architecture family
+    logger.info(f"\n--- [Step 2] Dataset Preprocessing ({effective_family}) ---")
+    if is_qwen3:
+        prepared_dataset = prepare_dataset_for_qwen3_asr(
+            tactical_train_dataset,
+            processor=processor,
+            language=language or "Korean",
+            normalize_text=normalize_text,
+        )
+        data_collator = DataCollatorForQwen3ASRFinetuning(
+            processor=processor, sampling_rate=sampling_rate
+        )
+    else:
+        prepared_dataset = prepare_dataset_for_whisper(
+            tactical_train_dataset,
+            processor=processor,
+            language=language,
+            task=task,
+            normalize_text=normalize_text,
+        )
+        data_collator = DataCollatorSpeechSeq2SeqWithPadding(processor=processor)
 
-    # 6. LoRA Model Setup (dynamically configured from YAML config / args)
+    # 6. LoRA / QLoRA Model Setup
     if lora_target_modules is None:
         lora_target_modules = ["q_proj", "v_proj"]
 
     logger.info(
-        f"\n--- [Step 3] LoRA Setup (r={lora_r}, alpha={lora_alpha}, "
-        f"targets={lora_target_modules}, dropout={lora_dropout}) ---"
+        f"\n--- [Step 3] {'QLoRA' if use_4bit else 'LoRA'} Setup "
+        f"(r={lora_r}, alpha={lora_alpha}, targets={lora_target_modules}, dropout={lora_dropout}) ---"
     )
     peft_model = setup_lora_model(
         model=model,
@@ -246,26 +372,52 @@ def run_pipeline(
         bias=lora_bias,
         language=language,
         task=task,
+        model_family=effective_family,
+        use_4bit=use_4bit,
+        gradient_checkpointing=gradient_checkpointing,
     )
 
     # 7. Model Fine-Tuning
-    logger.info("\n--- [Step 4] LoRA Fine-Tuning ---")
-    train_whisper(
-        model=peft_model,
-        train_dataset=prepared_dataset,
-        data_collator=data_collator,
-        output_dir=output_dir,
-        batch_size=batch_size,
-        learning_rate=learning_rate,
-        num_train_epochs=epochs,
-        max_steps=max_steps,
-        logging_steps=logging_steps,
-        fp16=fp16,
-        logger=logger,
-    )
+    logger.info(f"\n--- [Step 4] {'QLoRA' if use_4bit else 'LoRA'} Fine-Tuning ---")
+    if is_qwen3:
+        train_qwen3_asr(
+            model=peft_model,
+            processor=processor,
+            train_dataset=prepared_dataset,
+            data_collator=data_collator,
+            output_dir=output_dir,
+            batch_size=batch_size,
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            learning_rate=learning_rate,
+            num_train_epochs=epochs,
+            max_steps=max_steps,
+            logging_steps=logging_steps,
+            fp16=fp16,
+            bnb_4bit_compute_dtype=bnb_4bit_compute_dtype,
+            use_4bit=use_4bit,
+            gradient_checkpointing=gradient_checkpointing,
+            logger=logger,
+        )
+    else:
+        train_whisper(
+            model=peft_model,
+            train_dataset=prepared_dataset,
+            data_collator=data_collator,
+            output_dir=output_dir,
+            batch_size=batch_size,
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            learning_rate=learning_rate,
+            num_train_epochs=epochs,
+            max_steps=max_steps,
+            logging_steps=logging_steps,
+            fp16=fp16,
+            logger=logger,
+        )
+        configure_whisper_language(peft_model, processor=processor, language=language, task=task)
 
-    # Re-ensure generation_config language/task stays bound before post-FT eval
-    configure_whisper_language(peft_model, processor=processor, language=language, task=task)
+    # Re-enable KV cache before evaluation generation
+    if hasattr(peft_model, "config") and hasattr(peft_model.config, "use_cache"):
+        peft_model.config.use_cache = True
 
     # 8. Post Fine-Tuning Evaluation
     logger.info("\n--- [Step 5] Post Fine-Tuning Evaluation ---")
@@ -277,6 +429,8 @@ def run_pipeline(
         metrics=eval_metrics_list,
         language=language,
         task=task,
+        model_family=effective_family,
+        max_new_tokens=max_new_tokens,
         desc="Post Fine-Tuning Evaluation",
         logger=logger,
     )
@@ -306,13 +460,13 @@ def run_pipeline(
 def parse_args() -> argparse.Namespace:
     """Parse command line arguments with optional YAML config support."""
     parser = argparse.ArgumentParser(
-        description="Speech Challenge 2026 - Tactical Whisper Training Pipeline"
+        description="Speech Challenge 2026 - Tactical ASR Training Pipeline (Whisper & Qwen3-ASR)"
     )
     parser.add_argument(
         "--config",
         type=str,
         default=None,
-        help="Path to YAML configuration file (e.g., configs/default_config.yaml, configs/config_korean.yaml)",
+        help="Path to YAML configuration file (e.g., configs/config_qwen3_korean.yaml)",
     )
     parser.add_argument(
         "--model_id",
@@ -321,16 +475,28 @@ def parse_args() -> argparse.Namespace:
         help="Hugging Face model ID (default: openai/whisper-small)",
     )
     parser.add_argument(
+        "--model_family",
+        type=str,
+        default=None,
+        help="Model architecture family: 'whisper' or 'qwen3_asr'",
+    )
+    parser.add_argument(
+        "--use_4bit",
+        action="store_true",
+        default=None,
+        help="Enable 4-bit NF4 QLoRA quantization via bitsandbytes",
+    )
+    parser.add_argument(
         "--language",
         type=str,
         default=None,
-        help="Whisper target language (e.g., Korean, English)",
+        help="Target language (e.g., Korean, English)",
     )
     parser.add_argument(
         "--task",
         type=str,
         default=None,
-        help="Whisper task (default: transcribe)",
+        help="ASR task (default: transcribe)",
     )
     parser.add_argument(
         "--dataset_name",
@@ -366,7 +532,7 @@ def parse_args() -> argparse.Namespace:
         "--output_dir",
         type=str,
         default=None,
-        help="Training output directory (default: ./checkpoints/tactical_whisper)",
+        help="Training output directory",
     )
     parser.add_argument(
         "--epochs",
@@ -384,13 +550,19 @@ def parse_args() -> argparse.Namespace:
         "--batch_size",
         type=int,
         default=None,
-        help="Batch size per device (default: 4)",
+        help="Batch size per device",
+    )
+    parser.add_argument(
+        "--gradient_accumulation_steps",
+        type=int,
+        default=None,
+        help="Gradient accumulation steps",
     )
     parser.add_argument(
         "--learning_rate",
         type=float,
         default=None,
-        help="Learning rate (default: 1e-3)",
+        help="Learning rate",
     )
     parser.add_argument(
         "--seed",
@@ -415,7 +587,7 @@ def parse_args() -> argparse.Namespace:
         "--lora_alpha",
         type=int,
         default=None,
-        help="LoRA alpha scaling parameter (default from config or 32)",
+        help="LoRA alpha scaling parameter",
     )
     parser.add_argument(
         "--lora_target_modules",
@@ -427,7 +599,7 @@ def parse_args() -> argparse.Namespace:
         "--lora_dropout",
         type=float,
         default=None,
-        help="LoRA dropout probability (default from config or 0.05)",
+        help="LoRA dropout probability",
     )
     parser.add_argument(
         "--lora_bias",
@@ -459,6 +631,10 @@ if __name__ == "__main__":
     eval_cfg = cfg.get("evaluation", {})
 
     model_id = cli_args.model_id or model_cfg.get("model_id", "openai/whisper-small")
+    model_family = cli_args.model_family or model_cfg.get("model_family", None)
+    use_4bit = cli_args.use_4bit if cli_args.use_4bit is not None else model_cfg.get("use_4bit", False)
+    bnb_quant_type = model_cfg.get("bnb_4bit_quant_type", "nf4")
+    bnb_compute_dtype = model_cfg.get("bnb_4bit_compute_dtype", "auto")
     language = cli_args.language or model_cfg.get("language", None)
     task = cli_args.task or model_cfg.get("task", "transcribe")
 
@@ -480,9 +656,15 @@ if __name__ == "__main__":
     epochs = cli_args.epochs or train_cfg.get("num_train_epochs", 2)
     max_steps = cli_args.max_steps if cli_args.max_steps is not None else train_cfg.get("max_steps", -1)
     batch_size = cli_args.batch_size or train_cfg.get("per_device_train_batch_size", 4)
+    gradient_accumulation_steps = (
+        cli_args.gradient_accumulation_steps
+        if cli_args.gradient_accumulation_steps is not None
+        else train_cfg.get("gradient_accumulation_steps", 1)
+    )
     learning_rate = cli_args.learning_rate or train_cfg.get("learning_rate", 1e-3)
     logging_steps = train_cfg.get("logging_steps", 5)
     fp16 = train_cfg.get("fp16", None)
+    gradient_checkpointing = train_cfg.get("gradient_checkpointing", False)
     seed = cli_args.seed or exp_cfg.get("seed", 42)
     skip_zero_shot = (
         cli_args.skip_zero_shot
@@ -499,6 +681,7 @@ if __name__ == "__main__":
 
     eval_metric = eval_cfg.get("metric", "wer")
     normalize_text = eval_cfg.get("normalize_text", True)
+    max_new_tokens = eval_cfg.get("max_new_tokens", 256)
 
     logger = setup_logger("train")
     if config_file:
@@ -506,6 +689,10 @@ if __name__ == "__main__":
 
     run_pipeline(
         model_id=model_id,
+        model_family=model_family,
+        use_4bit=use_4bit,
+        bnb_4bit_quant_type=bnb_quant_type,
+        bnb_4bit_compute_dtype=bnb_compute_dtype,
         dataset_name=dataset_name,
         subset=subset,
         split=split,
@@ -524,9 +711,11 @@ if __name__ == "__main__":
         epochs=epochs,
         max_steps=max_steps,
         batch_size=batch_size,
+        gradient_accumulation_steps=gradient_accumulation_steps,
         learning_rate=learning_rate,
         logging_steps=logging_steps,
         fp16=fp16,
+        gradient_checkpointing=gradient_checkpointing,
         seed=seed,
         skip_zero_shot=skip_zero_shot,
         lora_r=lora_r,
@@ -535,5 +724,6 @@ if __name__ == "__main__":
         lora_dropout=lora_dropout,
         lora_bias=lora_bias,
         eval_metric=eval_metric,
+        max_new_tokens=max_new_tokens,
         logger=logger,
     )

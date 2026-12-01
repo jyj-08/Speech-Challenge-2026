@@ -8,11 +8,12 @@ numpy
 # Audio Augmentation & Degradation
 audiomentations
 
-# Hugging Face Ecosystem
+# Hugging Face Ecosystem & QLoRA
 datasets
-transformers
+transformers>=5.0.0
 accelerate
 peft
+bitsandbytes
 evaluate
 jiwer
 
@@ -24,5 +25,6 @@ matplotlib
 pyyaml
 pytest
 
-# Codec (optional, for advanced audio decoding)
+# Codec / Legacy Qwen Backend (optional)
 torchcodec
+# qwen-asr  # Optional: only needed for non-hf Qwen/Qwen3-ASR-1.7B weights (pins transformers==4.57.6)

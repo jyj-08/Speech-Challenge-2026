@@ -237,11 +237,16 @@ def run_snr_curve_evaluation(
     apply_bandpass: bool,
     seed: int,
     logger: Any,
+    model_family: Optional[str] = None,
+    use_4bit: bool = False,
+    bnb_4bit_quant_type: str = "nf4",
+    bnb_4bit_compute_dtype: str = "auto",
+    max_new_tokens: int = 256,
 ) -> Dict[str, Any]:
     """Evaluate Baseline and LoRA models across progressive SNR degradation steps."""
     from src.data_loader import load_speech_dataset
     from src.eval_metrics import load_model_for_eval, run_evaluation
-    from src.model import get_default_device, load_whisper_model_and_processor
+    from src.model import get_default_device, load_asr_model_and_processor
 
     device = get_default_device()
     raw_dataset = load_speech_dataset(
@@ -271,9 +276,16 @@ def run_snr_curve_evaluation(
     }
 
     # 1. Baseline (Zero-shot) evaluation across all SNR levels
-    logger.info(f"Loading Baseline model: {model_id}")
-    base_model, processor = load_whisper_model_and_processor(
-        model_id=model_id, device=device, language=language, task=task
+    logger.info(f"Loading Baseline model: {model_id} (family={model_family or 'auto'}, 4bit={use_4bit})")
+    base_model, processor = load_asr_model_and_processor(
+        model_id=model_id,
+        device=device,
+        language=language,
+        task=task,
+        model_family=model_family,
+        use_4bit=use_4bit,
+        bnb_4bit_quant_type=bnb_4bit_quant_type,
+        bnb_4bit_compute_dtype=bnb_4bit_compute_dtype,
     )
     for label, _ in snr_levels:
         scores, _ = run_evaluation(
@@ -284,6 +296,8 @@ def run_snr_curve_evaluation(
             metrics=metrics_list,
             language=language,
             task=task,
+            model_family=model_family,
+            max_new_tokens=max_new_tokens,
             desc=f"Baseline [{label}]",
             logger=logger,
         )
@@ -300,6 +314,10 @@ def run_snr_curve_evaluation(
             device=device,
             language=language,
             task=task,
+            model_family=model_family,
+            use_4bit=use_4bit,
+            bnb_4bit_quant_type=bnb_4bit_quant_type,
+            bnb_4bit_compute_dtype=bnb_4bit_compute_dtype,
         )
         for label, _ in snr_levels:
             scores, _ = run_evaluation(
@@ -310,6 +328,8 @@ def run_snr_curve_evaluation(
                 metrics=metrics_list,
                 language=language,
                 task=task,
+                model_family=model_family,
+                max_new_tokens=max_new_tokens,
                 desc=f"LoRA [{label}]",
                 logger=logger,
             )
@@ -323,6 +343,8 @@ def run_snr_curve_evaluation(
     return {
         "mode": "snr_curve",
         "model_id": model_id,
+        "model_family": model_family,
+        "use_4bit": use_4bit,
         "checkpoint_dir": checkpoint_dir,
         "dataset": {"name": dataset_name, "subset": subset, "split": split, "num_samples": len(raw_dataset)},
         "language": language,
@@ -341,10 +363,15 @@ def run_custom_audio_evaluation(
     task: str,
     sampling_rate: int,
     logger: Any,
+    model_family: Optional[str] = None,
+    use_4bit: bool = False,
+    bnb_4bit_quant_type: str = "nf4",
+    bnb_4bit_compute_dtype: str = "auto",
+    max_new_tokens: int = 256,
 ) -> Dict[str, Any]:
     """Evaluate Baseline and LoRA models on real-world custom .wav recordings."""
     from src.eval_metrics import load_model_for_eval, run_evaluation
-    from src.model import get_default_device, load_whisper_model_and_processor
+    from src.model import get_default_device, load_asr_model_and_processor
 
     device = get_default_device()
     custom_dataset = load_custom_audio_manifest(
@@ -353,8 +380,15 @@ def run_custom_audio_evaluation(
     logger.info(f"Loaded {len(custom_dataset)} custom audio sample(s) from '{manifest_path}'.")
 
     metrics_list = ["wer", "cer", "normalized_cer"]
-    base_model, processor = load_whisper_model_and_processor(
-        model_id=model_id, device=device, language=language, task=task
+    base_model, processor = load_asr_model_and_processor(
+        model_id=model_id,
+        device=device,
+        language=language,
+        task=task,
+        model_family=model_family,
+        use_4bit=use_4bit,
+        bnb_4bit_quant_type=bnb_4bit_quant_type,
+        bnb_4bit_compute_dtype=bnb_4bit_compute_dtype,
     )
     base_scores, base_samples = run_evaluation(
         model=base_model,
@@ -364,6 +398,8 @@ def run_custom_audio_evaluation(
         metrics=metrics_list,
         language=language,
         task=task,
+        model_family=model_family,
+        max_new_tokens=max_new_tokens,
         desc="Baseline [Custom WAV]",
         logger=logger,
     )
@@ -378,6 +414,10 @@ def run_custom_audio_evaluation(
             device=device,
             language=language,
             task=task,
+            model_family=model_family,
+            use_4bit=use_4bit,
+            bnb_4bit_quant_type=bnb_4bit_quant_type,
+            bnb_4bit_compute_dtype=bnb_4bit_compute_dtype,
         )
         lora_scores, lora_samples = run_evaluation(
             model=lora_model,
@@ -387,6 +427,8 @@ def run_custom_audio_evaluation(
             metrics=metrics_list,
             language=language,
             task=task,
+            model_family=model_family,
+            max_new_tokens=max_new_tokens,
             desc="LoRA [Custom WAV]",
             logger=logger,
         )
@@ -415,6 +457,8 @@ def run_custom_audio_evaluation(
     return {
         "mode": "custom_audio",
         "model_id": model_id,
+        "model_family": model_family,
+        "use_4bit": use_4bit,
         "checkpoint_dir": checkpoint_dir,
         "manifest_path": manifest_path,
         "num_samples": len(custom_dataset),
@@ -438,6 +482,8 @@ def parse_args() -> argparse.Namespace:
         help="Evaluation mode: 'snr' for Clean->-5dB curve, 'custom' for real WAV manifest",
     )
     parser.add_argument("--model_id", type=str, default=None, help="Base Hugging Face model ID")
+    parser.add_argument("--model_family", type=str, default=None, help="whisper or qwen3_asr")
+    parser.add_argument("--use_4bit", action="store_true", default=None, help="Enable 4-bit QLoRA loading")
     parser.add_argument("--checkpoint_dir", type=str, default=None, help="Path to LoRA checkpoint directory")
     parser.add_argument("--language", type=str, default=None, help="Target language (e.g., Korean)")
     parser.add_argument("--task", type=str, default=None, help="Whisper task (default: transcribe)")
@@ -483,8 +529,15 @@ def main() -> None:
     dataset_cfg = cfg.get("dataset", {})
     deg_cfg = cfg.get("degradation", {})
     train_cfg = cfg.get("training", {})
+    eval_cfg = cfg.get("evaluation", {})
 
     model_id = args.model_id or model_cfg.get("model_id", "openai/whisper-small")
+    model_family = args.model_family or model_cfg.get("model_family", None)
+    use_4bit = args.use_4bit if args.use_4bit is not None else model_cfg.get("use_4bit", False)
+    bnb_quant_type = model_cfg.get("bnb_4bit_quant_type", "nf4")
+    bnb_compute_dtype = model_cfg.get("bnb_4bit_compute_dtype", "auto")
+    max_new_tokens = eval_cfg.get("max_new_tokens", 256)
+
     checkpoint_dir = args.checkpoint_dir
     if checkpoint_dir is None and args.config:
         candidate = train_cfg.get("output_dir")
@@ -510,6 +563,11 @@ def main() -> None:
             task=task,
             sampling_rate=sampling_rate,
             logger=logger,
+            model_family=model_family,
+            use_4bit=use_4bit,
+            bnb_4bit_quant_type=bnb_quant_type,
+            bnb_4bit_compute_dtype=bnb_compute_dtype,
+            max_new_tokens=max_new_tokens,
         )
     else:
         dataset_name = args.dataset_name or dataset_cfg.get("name", "openslr/librispeech_asr")
@@ -533,6 +591,11 @@ def main() -> None:
             apply_bandpass=not args.no_bandpass,
             seed=args.seed,
             logger=logger,
+            model_family=model_family,
+            use_4bit=use_4bit,
+            bnb_4bit_quant_type=bnb_4bit_quant_type,
+            bnb_4bit_compute_dtype=bnb_compute_dtype,
+            max_new_tokens=max_new_tokens,
         )
 
     if args.output_file:

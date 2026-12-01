@@ -1,8 +1,8 @@
 """Audio preprocessing, text normalization, and augmentation pipeline module.
 
 Includes tactical radio degradation simulation (narrowband filtering + Gaussian noise),
-language-aware text normalization (English / Korean), and Hugging Face Whisper feature
-extraction and batch collation.
+language-aware text normalization (English / Korean), Hugging Face Whisper & Qwen3-ASR
+feature extraction, batch collation, and Qwen3-ASR output parsing.
 Robust against dict, torchcodec AudioDecoder, and Audio(decode=False) bytes/path payloads.
 """
 
@@ -24,6 +24,21 @@ def is_korean_language(language: Optional[str]) -> bool:
     if not language:
         return False
     return language.strip().lower() in ("korean", "ko")
+
+
+def canonicalize_language_name(language: Optional[str]) -> Optional[str]:
+    """Normalize language string to Qwen3-ASR canonical name (e.g. 'ko' -> 'Korean')."""
+    if not language:
+        return None
+    s = str(language).strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low in ("ko", "korean"):
+        return "Korean"
+    if low in ("en", "english"):
+        return "English"
+    return s[:1].upper() + s[1:].lower()
 
 
 def normalize_transcript(text: str, language: Optional[str] = None) -> str:
@@ -56,6 +71,37 @@ def normalize_for_cer(text: str, language: Optional[str] = None) -> str:
     if not is_korean_language(language):
         base = re.sub(r"[^A-Z0-9\s]", "", base)
     return re.sub(r"\s+", "", base)
+
+
+def parse_qwen3_asr_output(raw_text: Optional[str]) -> str:
+    """Extract pure transcription text from Qwen3-ASR raw decoded output.
+
+    Strips chat-template wrappers (e.g. 'assistant\\n'), special tags ('<|im_end|>'),
+    and Qwen3-ASR metadata prefixes ('language Korean<asr_text>...').
+    """
+    if raw_text is None:
+        return ""
+    text = str(raw_text).strip()
+    if not text:
+        return ""
+
+    for tok in ("<|im_end|>", "<|endoftext|>"):
+        text = text.replace(tok, "")
+    text = text.strip()
+
+    if "assistant\n" in text:
+        text = text.split("assistant\n", 1)[-1].strip()
+
+    marker = "<asr_text>"
+    if marker in text:
+        prefix, transcription = text.split(marker, 1)
+        if prefix.strip().lower() == "language none" and not transcription.strip():
+            return ""
+        return transcription.strip()
+
+    # Handle case where only leading "language <Lang>" metadata line appeared
+    text = re.sub(r"^language\s+[A-Za-z]+\s*", "", text, flags=re.IGNORECASE)
+    return text.strip()
 
 
 def decode_audio_bytes_or_path(
@@ -196,20 +242,7 @@ def prepare_dataset_for_whisper(
     task: str = "transcribe",
     normalize_text: bool = True,
 ) -> Dataset:
-    """Preprocess dataset for Whisper: converts audio to log-mel spectrogram and text to token IDs.
-
-    Args:
-        dataset: Input audio dataset.
-        processor: WhisperProcessor instance.
-        remove_columns: Whether to remove original dataset columns.
-        num_proc: Number of processes for parallel mapping.
-        language: Target language (e.g., "Korean", "English") for tokenizer prefix & normalization.
-        task: Whisper task (e.g., "transcribe").
-        normalize_text: Whether to normalize target transcripts before tokenization.
-
-    Returns:
-        Dataset: Processed dataset ready for Seq2SeqTrainer.
-    """
+    """Preprocess dataset for Whisper: converts audio to log-mel spectrogram and text to token IDs."""
     if language and hasattr(processor, "tokenizer"):
         if hasattr(processor.tokenizer, "set_prefix_tokens"):
             processor.tokenizer.set_prefix_tokens(language=language.lower(), task=task)
@@ -228,6 +261,51 @@ def prepare_dataset_for_whisper(
 
     columns_to_remove = dataset.column_names if remove_columns else None
     print("Preparing dataset (Mel-spectrogram & Token IDs) for Whisper...")
+    prepared = dataset.map(_prepare, remove_columns=columns_to_remove, num_proc=num_proc)
+    return prepared
+
+
+def build_qwen3_asr_prefix(
+    processor: Any,
+    language: Optional[str] = "Korean",
+    prompt: str = "",
+) -> str:
+    """Build Qwen3-ASR chat-template prefix up to 'language <Lang><asr_text>'."""
+    messages = [
+        {"role": "system", "content": prompt or ""},
+        {"role": "user", "content": [{"type": "audio", "audio": None}]},
+    ]
+    prefix_text = processor.apply_chat_template(
+        [messages], add_generation_prompt=True, tokenize=False
+    )[0]
+    canonical_lang = canonicalize_language_name(language)
+    if canonical_lang:
+        prefix_text = f"{prefix_text}language {canonical_lang}<asr_text>"
+    return prefix_text
+
+
+def prepare_dataset_for_qwen3_asr(
+    dataset: Dataset,
+    processor: Any,
+    language: Optional[str] = "Korean",
+    normalize_text: bool = True,
+    prompt: str = "",
+    num_proc: Optional[int] = None,
+) -> Dataset:
+    """Prepare dataset with chat-template prefix and normalized target_text for Qwen3-ASR SFT."""
+    prefix_text = build_qwen3_asr_prefix(processor, language=language, prompt=prompt)
+
+    def _prepare(batch):
+        text = batch["text"]
+        if normalize_text:
+            text = normalize_transcript(text, language=language)
+        return {
+            "target_text": text,
+            "prefix_text": prefix_text,
+        }
+
+    columns_to_remove = [c for c in dataset.column_names if c != "audio"]
+    print("Preparing dataset (Chat prompt & normalized targets) for Qwen3-ASR...")
     prepared = dataset.map(_prepare, remove_columns=columns_to_remove, num_proc=num_proc)
     return prepared
 
@@ -260,3 +338,60 @@ class DataCollatorSpeechSeq2SeqWithPadding:
 
         batch["labels"] = labels
         return batch
+
+
+@dataclass
+class DataCollatorForQwen3ASRFinetuning:
+    """Data collator for Qwen3-ASR causal Speech-LLM supervised fine-tuning.
+
+    Right-pads both prefix+target and prefix-only sequences through Qwen3ASRProcessor
+    so prompt, audio placeholder tokens, and padding tokens are cleanly masked with -100.
+    """
+
+    processor: Any
+    sampling_rate: int = 16000
+
+    def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
+        audios: List[np.ndarray] = []
+        prefix_texts: List[str] = []
+        full_texts: List[str] = []
+
+        eos = getattr(self.processor.tokenizer, "eos_token", None) or "<|im_end|>"
+        for feat in features:
+            audio_array, _, _ = extract_audio_array_and_sr(
+                feat["audio"], default_sr=self.sampling_rate
+            )
+            audios.append(np.asarray(audio_array, dtype=np.float32))
+            pfx = feat["prefix_text"]
+            tgt = feat["target_text"]
+            prefix_texts.append(pfx)
+            full_texts.append(f"{pfx}{tgt}{eos}")
+
+        full_inputs = self.processor(
+            text=full_texts,
+            audio=audios,
+            padding=True,
+            padding_side="right",
+            truncation=False,
+            return_tensors="pt",
+        )
+        prefix_inputs = self.processor(
+            text=prefix_texts,
+            audio=audios,
+            padding=True,
+            padding_side="right",
+            truncation=False,
+            return_tensors="pt",
+        )
+
+        prefix_lens = prefix_inputs["attention_mask"].sum(dim=1).tolist()
+        labels = full_inputs["input_ids"].clone()
+        for idx, prefix_len in enumerate(prefix_lens):
+            labels[idx, :prefix_len] = -100
+
+        pad_id = self.processor.tokenizer.pad_token_id
+        if pad_id is not None:
+            labels[labels == pad_id] = -100
+
+        full_inputs["labels"] = labels
+        return full_inputs

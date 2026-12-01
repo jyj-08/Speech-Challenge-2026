@@ -1,7 +1,8 @@
 """Evaluation metrics and inference pipeline for tactical speech recognition.
 
 Computes Word Error Rate (WER), Character Error Rate (CER), and space/punctuation-removed
-Normalized CER on test/validation datasets for base Whisper models or fine-tuned LoRA checkpoints.
+Normalized CER on test/validation datasets for Whisper and Qwen3-ASR models
+(base zero-shot or fine-tuned LoRA/QLoRA checkpoints).
 """
 
 import argparse
@@ -85,6 +86,25 @@ def compute_wer_cer(
     return results
 
 
+def _move_inputs_to_model_device(model: Any, inputs: Dict[str, Any], fallback_device: Any) -> Dict[str, Any]:
+    """Move tensor inputs onto the model's input device cleanly."""
+    import torch
+
+    target_device = fallback_device
+    if hasattr(model, "device"):
+        target_device = model.device
+    else:
+        try:
+            target_device = next(model.parameters()).device
+        except StopIteration:
+            pass
+
+    moved: Dict[str, Any] = {}
+    for k, v in inputs.items():
+        moved[k] = v.to(target_device) if torch.is_tensor(v) else v
+    return moved
+
+
 def _generate_transcription(
     model: Any,
     processor: Any,
@@ -93,9 +113,36 @@ def _generate_transcription(
     device: Any,
     language: Optional[str] = None,
     task: str = "transcribe",
+    model_family: Optional[str] = None,
+    max_new_tokens: int = 256,
 ) -> str:
-    """Run Whisper generation on a single audio array and return decoded text."""
+    """Run Whisper or Qwen3-ASR generation on a single audio array and return decoded text."""
+    import numpy as np
     import torch
+    from src.model import align_audio_input_dtype, is_qwen3_asr_family
+    from src.preprocess import canonicalize_language_name, parse_qwen3_asr_output
+
+    is_qwen3 = is_qwen3_asr_family(model_family) or getattr(
+        getattr(model, "config", None), "model_type", ""
+    ) == "qwen3_asr"
+
+    if is_qwen3:
+        canonical_lang = canonicalize_language_name(language)
+        audio_np = np.asarray(audio_array, dtype=np.float32)
+        inputs = processor.apply_transcription_request(
+            audio=audio_np,
+            language=canonical_lang,
+        )
+        inputs = _move_inputs_to_model_device(model, dict(inputs), device)
+        inputs = align_audio_input_dtype(model, inputs)
+
+        prompt_len = inputs["input_ids"].shape[1]
+        with torch.no_grad():
+            predicted_ids = model.generate(**inputs, max_new_tokens=max_new_tokens)
+
+        gen_ids = predicted_ids[:, prompt_len:]
+        raw_decoded = processor.tokenizer.batch_decode(gen_ids, skip_special_tokens=True)[0]
+        return parse_qwen3_asr_output(raw_decoded)
 
     inputs = processor(audio_array, sampling_rate=sample_rate, return_tensors="pt")
     input_features = inputs.input_features.to(device)
@@ -123,19 +170,23 @@ def run_evaluation(
     metrics: Optional[List[str]] = None,
     language: Optional[str] = None,
     task: str = "transcribe",
+    model_family: Optional[str] = None,
+    max_new_tokens: int = 256,
     desc: str = "Evaluating",
     logger: Optional[Any] = None,
 ) -> Tuple[Dict[str, float], List[Dict[str, Any]]]:
     """Run inference over dataset and compute WER, CER, and Normalized CER.
 
     Args:
-        model: Whisper model or PEFT Whisper model.
-        processor: WhisperProcessor instance.
+        model: Whisper or Qwen3-ASR model (base or PEFT).
+        processor: Corresponding processor instance.
         dataset: Hugging Face dataset or list of dicts with 'audio' and 'text'.
         device: Torch device (CUDA/CPU).
         metrics: Metrics to evaluate (default: ['wer', 'cer', 'normalized_cer']).
         language: Target language (e.g. 'Korean', 'English').
-        task: Whisper task ('transcribe' or 'translate').
+        task: Task ('transcribe' or 'translate').
+        model_family: Architecture family ('whisper' or 'qwen3_asr').
+        max_new_tokens: Max tokens to generate for Speech-LLM decoding.
         desc: Progress bar description.
         logger: Logger instance.
 
@@ -175,6 +226,8 @@ def run_evaluation(
             device=device,
             language=language,
             task=task,
+            model_family=model_family,
+            max_new_tokens=max_new_tokens,
         )
         pred_clean = normalize_transcript(transcription, language=language)
         ref_clean = normalize_transcript(ground_truth, language=language)
@@ -204,6 +257,8 @@ def evaluate_wer(
     desc: str = "Inference & Evaluation",
     language: Optional[str] = None,
     task: str = "transcribe",
+    model_family: Optional[str] = None,
+    max_new_tokens: int = 256,
     logger: Optional[Any] = None,
 ) -> Tuple[float, List[str], List[str]]:
     """Evaluate Speech-to-Text model on dataset using the specified primary metric."""
@@ -218,6 +273,8 @@ def evaluate_wer(
         metrics=[metric_name],
         language=language,
         task=task,
+        model_family=model_family,
+        max_new_tokens=max_new_tokens,
         desc=desc,
         logger=logger,
     )
@@ -234,31 +291,43 @@ def load_model_for_eval(
     device: Optional[Any] = None,
     language: Optional[str] = None,
     task: str = "transcribe",
+    model_family: Optional[str] = None,
+    use_4bit: bool = False,
+    bnb_4bit_quant_type: str = "nf4",
+    bnb_4bit_compute_dtype: str = "auto",
 ) -> Tuple[Any, Any]:
-    """Load base model or fine-tuned LoRA checkpoint for evaluation."""
+    """Load base model or fine-tuned LoRA/QLoRA checkpoint for evaluation."""
     from peft import PeftModel
     from src.model import (
         configure_whisper_language,
         get_default_device,
-        load_whisper_model_and_processor,
+        is_qwen3_asr_family,
+        load_asr_model_and_processor,
     )
 
-    if device is None:
-        device = get_default_device()
+    target_device = get_default_device(device)
 
-    base_model, processor = load_whisper_model_and_processor(
-        model_id, device=device, language=language, task=task
+    base_model, processor = load_asr_model_and_processor(
+        model_id=model_id,
+        device=target_device,
+        language=language,
+        task=task,
+        model_family=model_family,
+        use_4bit=use_4bit,
+        bnb_4bit_quant_type=bnb_4bit_quant_type,
+        bnb_4bit_compute_dtype=bnb_4bit_compute_dtype,
     )
+
+    is_qwen3 = is_qwen3_asr_family(model_family, model_id)
 
     if checkpoint_dir and os.path.exists(checkpoint_dir):
-        # checkpoint- 로 시작하는 하위 디렉토리 목록 스캔
+        # Scan checkpoint-* subdirectories if present; otherwise use checkpoint_dir directly
         subdirs = [
             d for d in os.listdir(checkpoint_dir)
             if os.path.isdir(os.path.join(checkpoint_dir, d)) and d.startswith("checkpoint-")
         ]
 
-        if subdirs:
-            # step 번호(숫자) 기준 또는 최종 수정 시간 기준으로 가장 최신 디렉토리 선택
+        if subdirs and not os.path.exists(os.path.join(checkpoint_dir, "adapter_config.json")):
             def _extract_step(d: str) -> int:
                 parts = d.split("-")
                 if len(parts) >= 2 and parts[-1].isdigit():
@@ -275,24 +344,30 @@ def load_model_for_eval(
             print(f"[INFO] 지정된 체크포인트 경로: {checkpoint_dir}")
 
         model = PeftModel.from_pretrained(base_model, checkpoint_dir)
-        configure_whisper_language(model, processor=processor, language=language, task=task)
+        if not is_qwen3:
+            configure_whisper_language(model, processor=processor, language=language, task=task)
     else:
         model = base_model
 
-    return model.to(device), processor
+    if not getattr(model, "hf_device_map", None):
+        model = model.to(target_device)
+
+    return model, processor
 
 
 def main() -> None:
     """CLI entry point for standalone evaluation."""
-    parser = argparse.ArgumentParser(description="Evaluate Whisper on Tactical Speech Dataset")
+    parser = argparse.ArgumentParser(description="Evaluate Whisper / Qwen3-ASR on Tactical Speech Dataset")
     parser.add_argument("--config", type=str, default=None, help="Path to YAML config file")
     parser.add_argument("--model_id", type=str, default=None)
+    parser.add_argument("--model_family", type=str, default=None, help="whisper or qwen3_asr")
+    parser.add_argument("--use_4bit", action="store_true", default=None, help="Enable 4-bit QLoRA loading")
     parser.add_argument("--checkpoint_dir", type=str, default=None, help="Path to LoRA checkpoint")
     parser.add_argument("--dataset_name", type=str, default=None)
     parser.add_argument("--subset", type=str, default=None)
     parser.add_argument("--split", type=str, default=None)
     parser.add_argument("--language", type=str, default=None, help="Target language (e.g. Korean)")
-    parser.add_argument("--task", type=str, default=None, help="Whisper task (e.g. transcribe)")
+    parser.add_argument("--task", type=str, default=None, help="Task (e.g. transcribe)")
     parser.add_argument("--no_degrade", action="store_true", help="Disable tactical degradation")
     parser.add_argument(
         "--metrics",
@@ -307,8 +382,14 @@ def main() -> None:
     model_cfg = cfg.get("model", {})
     dataset_cfg = cfg.get("dataset", {})
     deg_cfg = cfg.get("degradation", {})
+    eval_cfg = cfg.get("evaluation", {})
 
     model_id = args.model_id or model_cfg.get("model_id", "openai/whisper-small")
+    model_family = args.model_family or model_cfg.get("model_family", None)
+    use_4bit = args.use_4bit if args.use_4bit is not None else model_cfg.get("use_4bit", False)
+    bnb_quant_type = model_cfg.get("bnb_4bit_quant_type", "nf4")
+    bnb_compute_dtype = model_cfg.get("bnb_4bit_compute_dtype", "auto")
+
     dataset_name = args.dataset_name or dataset_cfg.get("name", "openslr/librispeech_asr")
     subset = args.subset if args.subset is not None else dataset_cfg.get(
         "subset", None if dataset_name != "openslr/librispeech_asr" else "clean"
@@ -317,6 +398,7 @@ def main() -> None:
     language = args.language or model_cfg.get("language", None)
     task = args.task or model_cfg.get("task", "transcribe")
     sampling_rate = dataset_cfg.get("sampling_rate", 16000)
+    max_new_tokens = eval_cfg.get("max_new_tokens", 256)
 
     logger = setup_logger("eval_cli")
     logger.info("Initializing evaluation pipeline...")
@@ -342,7 +424,14 @@ def main() -> None:
 
     # 3. Load model and processor
     model, processor = load_model_for_eval(
-        model_id, args.checkpoint_dir, language=language, task=task
+        model_id=model_id,
+        checkpoint_dir=args.checkpoint_dir,
+        language=language,
+        task=task,
+        model_family=model_family,
+        use_4bit=use_4bit,
+        bnb_4bit_quant_type=bnb_quant_type,
+        bnb_4bit_compute_dtype=bnb_compute_dtype,
     )
 
     # 4. Evaluate
@@ -353,6 +442,8 @@ def main() -> None:
         metrics=args.metrics,
         language=language,
         task=task,
+        model_family=model_family,
+        max_new_tokens=max_new_tokens,
         logger=logger,
     )
 
