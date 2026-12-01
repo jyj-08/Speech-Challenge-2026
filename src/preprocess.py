@@ -1,17 +1,119 @@
-"""Audio preprocessing and augmentation pipeline module.
+"""Audio preprocessing, text normalization, and augmentation pipeline module.
 
-Includes tactical radio degradation simulation (narrowband filtering + Gaussian noise)
-and Hugging Face Whisper feature extraction and batch collation.
-Robust against various audio data structures including dict and torchcodec AudioDecoder.
+Includes tactical radio degradation simulation (narrowband filtering + Gaussian noise),
+language-aware text normalization (English / Korean), and Hugging Face Whisper feature
+extraction and batch collation.
+Robust against dict, torchcodec AudioDecoder, and Audio(decode=False) bytes/path payloads.
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+import io
+import os
+import re
+from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
+import soundfile as sf
 import torch
 import torchaudio
 from audiomentations import Compose, AddGaussianSNR
-from datasets import Dataset
+from datasets import Audio, Dataset, Features, Sequence, Value
+
+
+def is_korean_language(language: Optional[str]) -> bool:
+    """Return True if the target language setting indicates Korean."""
+    if not language:
+        return False
+    return language.strip().lower() in ("korean", "ko")
+
+
+def normalize_transcript(text: str, language: Optional[str] = None) -> str:
+    """Normalize ASR transcript text according to target language.
+
+    - Korean: keeps Hangul syllables/jamo, digits, and single spaces only.
+    - English / default: strips outer whitespace, collapses spaces, and converts to uppercase.
+    """
+    if text is None:
+        return ""
+    cleaned = str(text)
+    if is_korean_language(language):
+        cleaned = re.sub(r"[^가-힣ㄱ-ㅎㅏ-ㅣ0-9\s]", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return cleaned
+
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().upper()
+    return cleaned
+
+
+def normalize_for_cer(text: str, language: Optional[str] = None) -> str:
+    """Normalize text for space- and punctuation-insensitive CER evaluation.
+
+    Removes all punctuation and whitespace so Korean spacing variance does not
+    penalize Character Error Rate (Normalized CER).
+    """
+    if text is None:
+        return ""
+    base = normalize_transcript(text, language=language)
+    if not is_korean_language(language):
+        base = re.sub(r"[^A-Z0-9\s]", "", base)
+    return re.sub(r"\s+", "", base)
+
+
+def decode_audio_bytes_or_path(
+    raw_bytes: Optional[bytes] = None,
+    audio_path: Optional[str] = None,
+    target_sr: Optional[int] = 16000,
+) -> Tuple[np.ndarray, int]:
+    """Decode encoded audio bytes or a local file path via soundfile and resample if needed."""
+    if raw_bytes is not None:
+        audio_array, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+    elif audio_path and os.path.exists(audio_path):
+        audio_array, sr = sf.read(audio_path, dtype="float32")
+    else:
+        raise ValueError(
+            f"Cannot decode audio: neither valid 'bytes' nor existing 'path' provided (path={audio_path!r})."
+        )
+
+    if audio_array.ndim > 1:
+        audio_array = np.mean(audio_array, axis=1)
+
+    if target_sr is not None and target_sr > 0 and sr != target_sr:
+        tensor_wav = torch.from_numpy(np.asarray(audio_array, dtype=np.float32)).unsqueeze(0)
+        audio_array = (
+            torchaudio.functional.resample(tensor_wav, orig_freq=sr, new_freq=target_sr)
+            .squeeze(0)
+            .numpy()
+        )
+        sr = target_sr
+
+    return np.asarray(audio_array, dtype=np.float32), int(sr)
+
+
+def _safe_get_field(obj: Any, key: str, default: Any = None) -> Any:
+    """Safely read a key or attribute from dict-like or custom objects without .get()."""
+    try:
+        return obj[key]
+    except (KeyError, AttributeError, TypeError):
+        return getattr(obj, key, default)
+
+
+def extract_audio_array_and_sr(
+    audio_data: Any, default_sr: int = 16000
+) -> Tuple[Any, int, str]:
+    """Safely extract (array, sampling_rate, path) from dict, AudioDecoder, or raw bytes."""
+    audio_array = _safe_get_field(audio_data, "array", None)
+    sample_rate = _safe_get_field(audio_data, "sampling_rate", default_sr)
+    audio_path = _safe_get_field(audio_data, "path", "") or ""
+
+    if audio_array is not None:
+        return np.asarray(audio_array, dtype=np.float32), int(sample_rate), str(audio_path)
+
+    raw_bytes = _safe_get_field(audio_data, "bytes", None)
+    decoded_array, decoded_sr = decode_audio_bytes_or_path(
+        raw_bytes=raw_bytes,
+        audio_path=audio_path,
+        target_sr=default_sr,
+    )
+    return decoded_array, decoded_sr, str(audio_path)
 
 
 class TacticalAudioDegrader:
@@ -51,27 +153,9 @@ class TacticalAudioDegrader:
     def __call__(self, batch: Dict[str, Any]) -> Dict[str, Any]:
         """Apply degradation to a single batch dict from a Hugging Face Dataset.
 
-        Safely handles both dictionary and custom object audio representations
-        (e.g., torchcodec AudioDecoder) without relying on dict-only methods like .get().
+        Safely handles dictionary, torchcodec AudioDecoder, and Audio(decode=False) representations.
         """
-        audio_data = batch["audio"]
-
-        try:
-            audio_array = audio_data["array"]
-        except (KeyError, AttributeError, TypeError):
-            audio_array = getattr(audio_data, "array", None)
-
-        try:
-            sample_rate = audio_data["sampling_rate"]
-        except (KeyError, AttributeError, TypeError):
-            sample_rate = getattr(audio_data, "sampling_rate", 16000)
-
-        # Safely access audio path without using dict-only .get()
-        try:
-            audio_path = audio_data["path"]
-        except (KeyError, AttributeError, TypeError):
-            audio_path = ""
-
+        audio_array, sample_rate, audio_path = extract_audio_array_and_sr(batch["audio"])
         noisy_audio = self.degrade_audio(audio_array, sample_rate)
 
         batch["audio"] = {
@@ -84,7 +168,21 @@ class TacticalAudioDegrader:
     def transform_dataset(self, dataset: Dataset, num_proc: Optional[int] = None) -> Dataset:
         """Map degradation over an entire dataset."""
         print("Applying tactical degradation (narrowband filter + noise) to dataset...")
-        degraded = dataset.map(self.__call__, num_proc=num_proc)
+        map_kwargs: Dict[str, Any] = {"num_proc": num_proc}
+
+        # When dataset uses Audio(decode=False) fallback, store degraded float32 arrays
+        # directly in Arrow to avoid invoking torchcodec's AudioEncoder during .map().
+        audio_feat = dataset.features.get("audio") if hasattr(dataset, "features") else None
+        if isinstance(audio_feat, Audio) and not audio_feat.decode:
+            new_features = dataset.features.copy()
+            new_features["audio"] = Features({
+                "array": Sequence(Value("float32")),
+                "sampling_rate": Value("int64"),
+                "path": Value("string"),
+            })
+            map_kwargs["features"] = new_features
+
+        degraded = dataset.map(self.__call__, **map_kwargs)
         print("Tactical dataset construction completed!")
         return degraded
 
@@ -94,6 +192,9 @@ def prepare_dataset_for_whisper(
     processor: Any,
     remove_columns: bool = True,
     num_proc: Optional[int] = None,
+    language: Optional[str] = None,
+    task: str = "transcribe",
+    normalize_text: bool = True,
 ) -> Dataset:
     """Preprocess dataset for Whisper: converts audio to log-mel spectrogram and text to token IDs.
 
@@ -102,27 +203,27 @@ def prepare_dataset_for_whisper(
         processor: WhisperProcessor instance.
         remove_columns: Whether to remove original dataset columns.
         num_proc: Number of processes for parallel mapping.
+        language: Target language (e.g., "Korean", "English") for tokenizer prefix & normalization.
+        task: Whisper task (e.g., "transcribe").
+        normalize_text: Whether to normalize target transcripts before tokenization.
 
     Returns:
         Dataset: Processed dataset ready for Seq2SeqTrainer.
     """
+    if language and hasattr(processor, "tokenizer"):
+        if hasattr(processor.tokenizer, "set_prefix_tokens"):
+            processor.tokenizer.set_prefix_tokens(language=language.lower(), task=task)
+
     def _prepare(batch):
-        audio = batch["audio"]
-
-        try:
-            audio_array = audio["array"]
-        except (KeyError, AttributeError, TypeError):
-            audio_array = getattr(audio, "array", None)
-
-        try:
-            sample_rate = audio["sampling_rate"]
-        except (KeyError, AttributeError, TypeError):
-            sample_rate = getattr(audio, "sampling_rate", 16000)
+        audio_array, sample_rate, _ = extract_audio_array_and_sr(batch["audio"])
+        text = batch["text"]
+        if normalize_text:
+            text = normalize_transcript(text, language=language)
 
         batch["input_features"] = processor.feature_extractor(
             audio_array, sampling_rate=sample_rate
         ).input_features[0]
-        batch["labels"] = processor.tokenizer(batch["text"]).input_ids
+        batch["labels"] = processor.tokenizer(text).input_ids
         return batch
 
     columns_to_remove = dataset.column_names if remove_columns else None

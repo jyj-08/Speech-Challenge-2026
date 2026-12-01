@@ -1,0 +1,51 @@
+# Tactical Speech Recognition - Korean Domain Configuration
+
+experiment:
+  name: "tactical_whisper_korean"
+  seed: 42
+
+model:
+  # Note: "openai/whisper-small" supports Korean natively.
+  # Alternative Korean fine-tuned checkpoints on HF Hub (e.g., "jiwon65/whisper-small_korean-zeroth") can also be used;
+  # ("ghost613/whisper-small-korean" is not currently published on HF Hub).
+  model_id: "openai/whisper-small"
+  device: "auto" # "auto", "cuda", or "cpu"
+  language: "Korean"
+  task: "transcribe"
+
+dataset:
+  name: "kresnik/zeroth_korean"
+  subset: null
+  train_split: "train[:50]"
+  eval_split: "test[:50]"
+  sampling_rate: 16000
+
+degradation:
+  enabled: true
+  min_snr_db: -5.0
+  max_snr_db: 10.0
+  central_freq: 1400.0
+  q: 0.707
+
+lora:
+  r: 8
+  lora_alpha: 32
+  target_modules:
+    - "q_proj"
+    - "v_proj"
+  lora_dropout: 0.05
+  bias: "none"
+
+training:
+  output_dir: "./checkpoints/tactical_whisper_korean"
+  num_train_epochs: 2
+  per_device_train_batch_size: 4
+  learning_rate: 0.001
+  logging_steps: 5
+  fp16: true
+  skip_zero_shot: false
+
+evaluation:
+  metric: "cer" # "cer", "normalized_cer", "wer", or "all"
+  normalize_text: true
+
