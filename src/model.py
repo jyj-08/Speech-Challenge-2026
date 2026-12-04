@@ -82,29 +82,100 @@ def resolve_compute_dtype(
     return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
 
+def _find_audio_tower(model: Any) -> Optional[Any]:
+    """Locate audio_tower inside raw or nested PeftModel wrappers."""
+    cur = model
+    for _ in range(5):
+        if hasattr(cur, "audio_tower"):
+            return getattr(cur, "audio_tower")
+        if hasattr(cur, "model") and getattr(cur, "model") is not cur:
+            cur = getattr(cur, "model")
+        elif hasattr(cur, "base_model") and getattr(cur, "base_model") is not cur:
+            cur = getattr(cur, "base_model")
+        else:
+            break
+
+    if hasattr(model, "named_modules"):
+        for name, mod in model.named_modules():
+            if name == "audio_tower" or name.endswith(".audio_tower"):
+                return mod
+    return None
+
+
+def get_model_autocast_dtype(model: Any, device: Optional[torch.device] = None) -> Optional[torch.dtype]:
+    """Determine safe autocast compute dtype for mixed-precision / 4-bit QLoRA inference."""
+    target_device = device if device is not None else getattr(model, "device", None)
+    dev_type = target_device.type if target_device is not None else "cpu"
+
+    # Prefer 4-bit quantization compute dtype if present (e.g. bfloat16 on L4/A100, float16 on T4)
+    if hasattr(model, "modules"):
+        for mod in model.modules():
+            qstate = getattr(mod, "quant_state", None)
+            if qstate is not None and getattr(qstate, "dtype", None) in (torch.float16, torch.bfloat16):
+                c_dtype = qstate.dtype
+                if dev_type == "cuda" or c_dtype == torch.bfloat16:
+                    return c_dtype
+
+    # Otherwise check multi-dim non-1D weights (e.g. conv_out, lm_head, unquantized Linear)
+    audio_tower = _find_audio_tower(model)
+    if audio_tower is not None:
+        conv_out = getattr(audio_tower, "conv_out", None)
+        if conv_out is not None and hasattr(conv_out, "weight") and conv_out.weight.dtype in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            c_dtype = conv_out.weight.dtype
+            if dev_type == "cuda" or c_dtype == torch.bfloat16:
+                return c_dtype
+
+    for param in model.parameters():
+        if param.is_floating_point() and param.ndim >= 2 and param.dtype in (torch.float16, torch.bfloat16):
+            if dev_type == "cuda" or param.dtype == torch.bfloat16:
+                return param.dtype
+    return None
+
+
 def get_audio_input_dtype(model: Any) -> Optional[torch.dtype]:
-    """Inspect expected floating-point dtype for audio encoder conv weights."""
-    unwrapped = getattr(model, "base_model", model)
-    unwrapped = getattr(unwrapped, "model", unwrapped)
-    audio_tower = getattr(unwrapped, "audio_tower", None)
+    """Inspect expected floating-point dtype for audio encoder conv layers.
+
+    Prefers conv2d1.bias.dtype (e.g. float32 after prepare_model_for_kbit_training)
+    over weight.dtype to avoid F.conv2d input/weight/bias dtype mismatches.
+    """
+    audio_tower = _find_audio_tower(model)
     if audio_tower is not None:
         conv1 = getattr(audio_tower, "conv2d1", None)
-        if conv1 is not None and hasattr(conv1, "weight"):
-            return conv1.weight.dtype
+        if conv1 is not None:
+            if getattr(conv1, "bias", None) is not None:
+                return conv1.bias.dtype
+            if hasattr(conv1, "weight"):
+                return conv1.weight.dtype
         for param in audio_tower.parameters():
             if param.is_floating_point():
                 return param.dtype
-    for param in unwrapped.parameters():
+    for param in model.parameters():
         if param.is_floating_point():
             return param.dtype
     return getattr(model, "dtype", None)
 
 
 def align_audio_input_dtype(model: Any, inputs: dict) -> dict:
-    """Cast floating-point tensor inputs (e.g. input_features) to match model conv dtype."""
+    """Ensure audio conv weight/bias and floating-point inputs share a consistent dtype."""
     target_dtype = get_audio_input_dtype(model)
     if target_dtype is None:
         return inputs
+
+    audio_tower = _find_audio_tower(model)
+    if audio_tower is not None:
+        for mod in audio_tower.modules():
+            if isinstance(mod, torch.nn.Conv2d):
+                has_bias = getattr(mod, "bias", None) is not None
+                conv_dtype = mod.bias.dtype if has_bias else target_dtype
+                if mod.weight.dtype != conv_dtype:
+                    mod.weight.data = mod.weight.data.to(dtype=conv_dtype)
+                if has_bias and mod.bias.dtype != conv_dtype:
+                    mod.bias.data = mod.bias.data.to(dtype=conv_dtype)
+                target_dtype = conv_dtype
+
     for k, v in list(inputs.items()):
         if torch.is_tensor(v) and v.is_floating_point() and v.dtype != target_dtype:
             inputs[k] = v.to(dtype=target_dtype)

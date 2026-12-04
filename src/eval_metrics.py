@@ -117,9 +117,10 @@ def _generate_transcription(
     max_new_tokens: int = 256,
 ) -> str:
     """Run Whisper or Qwen3-ASR generation on a single audio array and return decoded text."""
+    import contextlib
     import numpy as np
     import torch
-    from src.model import align_audio_input_dtype, is_qwen3_asr_family
+    from src.model import align_audio_input_dtype, get_model_autocast_dtype, is_qwen3_asr_family
     from src.preprocess import canonicalize_language_name, parse_qwen3_asr_output
 
     is_qwen3 = is_qwen3_asr_family(model_family) or getattr(
@@ -136,8 +137,16 @@ def _generate_transcription(
         inputs = _move_inputs_to_model_device(model, dict(inputs), device)
         inputs = align_audio_input_dtype(model, inputs)
 
+        input_dev = inputs["input_ids"].device
+        autocast_dtype = get_model_autocast_dtype(model, device=input_dev)
+        autocast_ctx = (
+            torch.amp.autocast(device_type=input_dev.type, dtype=autocast_dtype)
+            if autocast_dtype is not None
+            else contextlib.nullcontext()
+        )
+
         prompt_len = inputs["input_ids"].shape[1]
-        with torch.no_grad():
+        with torch.no_grad(), autocast_ctx:
             predicted_ids = model.generate(**inputs, max_new_tokens=max_new_tokens)
 
         gen_ids = predicted_ids[:, prompt_len:]
