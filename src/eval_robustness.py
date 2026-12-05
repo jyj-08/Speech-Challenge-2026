@@ -593,7 +593,7 @@ def main() -> None:
             logger=logger,
             model_family=model_family,
             use_4bit=use_4bit,
-            bnb_4bit_quant_type=bnb_4bit_quant_type,
+            bnb_4bit_quant_type=bnb_quant_type,
             bnb_4bit_compute_dtype=bnb_compute_dtype,
             max_new_tokens=max_new_tokens,
         )
