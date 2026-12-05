@@ -4,6 +4,8 @@ torchaudio
 torchao
 soundfile
 numpy
+scipy
+yt-dlp
 
 # Audio Augmentation & Degradation
 audiomentations

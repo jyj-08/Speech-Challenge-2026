@@ -15,6 +15,7 @@ venv/
 # Datasets and Large Data
 data/*
 !data/.gitkeep
+!data/youtube_clips_template.csv
 
 # Training checkpoints & model outputs
 checkpoints/*

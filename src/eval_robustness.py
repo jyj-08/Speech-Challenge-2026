@@ -108,7 +108,7 @@ def load_custom_audio_manifest(
 ) -> List[Dict[str, Any]]:
     """Load custom .wav recordings and transcripts from CSV or JSONL manifest.
 
-    Supported audio path column names: audio_path, path, file, wav_path, audio
+    Supported audio path column names: audio_filepath, audio_path, path, file, wav_path, audio
     Supported transcript column names: text, transcript, transcription, sentence, label
     """
     from src.preprocess import decode_audio_bytes_or_path
@@ -140,7 +140,9 @@ def load_custom_audio_manifest(
     dataset_items: List[Dict[str, Any]] = []
 
     for idx, row in enumerate(rows):
-        path_key = _find_first_key(row, ("audio_path", "path", "file", "wav_path", "audio"))
+        path_key = _find_first_key(
+            row, ("audio_filepath", "audio_path", "path", "file", "wav_path", "audio")
+        )
         text_key = _find_first_key(row, ("text", "transcript", "transcription", "sentence", "label"))
 
         if path_key is None or text_key is None:
@@ -149,7 +151,15 @@ def load_custom_audio_manifest(
             )
 
         raw_path = str(row[path_key]).strip()
-        resolved_path = raw_path if os.path.isabs(raw_path) else os.path.join(base_dir, raw_path)
+        if os.path.isabs(raw_path):
+            resolved_path = raw_path
+        elif audio_dir is not None:
+            candidate = os.path.join(audio_dir, raw_path)
+            resolved_path = candidate if os.path.exists(candidate) else raw_path
+        else:
+            manifest_rel = os.path.join(base_dir, raw_path)
+            resolved_path = manifest_rel if os.path.exists(manifest_rel) else raw_path
+
         if not os.path.exists(resolved_path):
             raise FileNotFoundError(f"Audio file not found (row {idx}): {resolved_path}")
 
