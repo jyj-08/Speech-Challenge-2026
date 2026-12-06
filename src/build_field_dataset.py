@@ -22,6 +22,7 @@ import argparse
 import csv
 import html
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import soundfile as sf
@@ -55,6 +57,169 @@ def resolve_yt_dlp_cmd() -> Optional[List[str]]:
     if importlib.util.find_spec("yt_dlp") is not None:
         return [sys.executable, "-m", "yt_dlp"]
     return None
+
+
+def resolve_demucs_cmd() -> Optional[List[str]]:
+    """Return command prefix for demucs CLI or Python module, or None if unavailable."""
+    cli = shutil.which("demucs")
+    if cli:
+        return [cli]
+    if importlib.util.find_spec("demucs") is not None:
+        return [sys.executable, "-m", "demucs"]
+    return None
+
+
+def is_playlist_url(url: str) -> bool:
+    """Return True if URL points to a YouTube playlist rather than a single video."""
+    parsed = urlparse(url.strip())
+    qs = parse_qs(parsed.query)
+    if "/playlist" in parsed.path.lower():
+        return True
+    if "list" in qs and "v" not in qs:
+        return True
+    return False
+
+
+def _fetch_playlist_video_urls(
+    yt_dlp_cmd: List[str],
+    playlist_url: str,
+    logger: Optional[Any] = None,
+) -> List[str]:
+    """Expand a YouTube playlist URL into individual video watch URLs via yt-dlp."""
+    cmd = [
+        *yt_dlp_cmd,
+        "--flat-playlist",
+        "--dump-single-json",
+        "--quiet",
+        "--no-warnings",
+        playlist_url,
+    ]
+    if logger:
+        logger.info(f"[Playlist] Expanding playlist entries: {playlist_url}")
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"yt-dlp playlist expansion failed for '{playlist_url}': {proc.stderr.strip()}"
+        )
+
+    data = json.loads(proc.stdout)
+    entries = data.get("entries") or []
+    video_urls: List[str] = []
+    for entry in entries:
+        if not entry:
+            continue
+        raw_url = entry.get("webpage_url") or entry.get("url") or entry.get("id")
+        if not raw_url:
+            continue
+        raw_url = str(raw_url).strip()
+        if not raw_url.startswith(("http://", "https://")):
+            raw_url = f"https://www.youtube.com/watch?v={raw_url}"
+        video_urls.append(raw_url)
+
+    if logger:
+        logger.info(f"[Playlist] Expanded '{playlist_url}' -> {len(video_urls)} video URL(s).")
+    return video_urls
+
+
+def expand_playlist_urls(
+    urls: List[str],
+    yt_dlp_cmd: Optional[List[str]] = None,
+    playlist_expander: Optional[Callable[[str], List[str]]] = None,
+    logger: Optional[Any] = None,
+) -> List[str]:
+    """Expand any playlist URLs in `urls` into deduplicated individual video URLs."""
+    expanded: List[str] = []
+    seen = set()
+
+    for url in urls:
+        if is_playlist_url(url):
+            if playlist_expander is not None:
+                items = playlist_expander(url)
+            else:
+                if yt_dlp_cmd is None:
+                    yt_dlp_cmd, _ = check_dependencies(require_ffmpeg=False)
+                items = _fetch_playlist_video_urls(yt_dlp_cmd, url, logger=logger)
+        else:
+            items = [url]
+
+        for item in items:
+            if item not in seen:
+                seen.add(item)
+                expanded.append(item)
+    return expanded
+
+
+def separate_vocals_with_demucs(
+    input_wav: str,
+    output_wav: str,
+    work_dir: str,
+    model_name: str = "htdemucs",
+    sample_rate: int = 16000,
+    ffmpeg_bin: Optional[str] = None,
+    logger: Optional[Any] = None,
+) -> Tuple[str, bool]:
+    """Isolate vocals stem via Demucs (--two-stems=vocals) and convert to 16kHz Mono PCM16.
+
+    Falls back to `input_wav` with a clear installation warning if `demucs` is missing.
+    Returns (resulting_wav_path, used_demucs).
+    """
+    log_warn = logger.warning if logger else print
+    log_info = logger.info if logger else print
+
+    demucs_cmd = resolve_demucs_cmd()
+    if demucs_cmd is None:
+        log_warn(
+            "[WARN] 'demucs'가 설치되어 있지 않아 BGM 제거(--remove_bgm)를 건너뛰고 원본 오디오를 사용합니다.\n"
+            "       설치 명령어: pip install demucs"
+        )
+        return input_wav, False
+
+    demucs_out = os.path.join(work_dir, "demucs_out")
+    os.makedirs(demucs_out, exist_ok=True)
+
+    cmd = [
+        *demucs_cmd,
+        "--two-stems=vocals",
+        "-n",
+        model_name,
+        "-o",
+        demucs_out,
+        input_wav,
+    ]
+    log_info(f"[Demucs] Separating vocals (model={model_name}, --two-stems=vocals)...")
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        log_warn(
+            f"[WARN] Demucs 실행 실패로 원본 오디오로 폴백합니다: {proc.stderr.strip()}"
+        )
+        return input_wav, False
+
+    vocals_path: Optional[str] = None
+    for root, _, files in os.walk(demucs_out):
+        if "vocals.wav" in files:
+            vocals_path = os.path.join(root, "vocals.wav")
+            break
+
+    if vocals_path is None:
+        log_warn("[WARN] Demucs vocals.wav 출력 파일을 찾지 못해 원본 오디오로 폴백합니다.")
+        return input_wav, False
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_wav)), exist_ok=True)
+    if ffmpeg_bin:
+        _convert_to_full_wav(
+            ffmpeg_bin=ffmpeg_bin,
+            src_audio_path=vocals_path,
+            out_wav_path=output_wav,
+            sample_rate=sample_rate,
+        )
+    else:
+        from src.preprocess import decode_audio_bytes_or_path
+
+        wav_arr, _ = decode_audio_bytes_or_path(audio_path=vocals_path, target_sr=sample_rate)
+        sf.write(output_wav, wav_arr, sample_rate, subtype="PCM_16")
+
+    log_info(f"[Demucs] Vocals isolated & converted ({sample_rate}Hz Mono PCM16): {output_wav}")
+    return output_wav, True
 
 
 def check_dependencies(require_ffmpeg: bool = True) -> Tuple[List[str], Optional[str]]:
@@ -410,36 +575,20 @@ def extract_candidates_from_url(
     min_duration: float = 3.0,
     max_duration: float = 10.0,
     max_clips: Optional[int] = None,
+    playlist_expander: Optional[Callable[[str], List[str]]] = None,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
-    """Extract 3~10s spoken segments from YouTube Korean subtitles and append to input CSV."""
+    """Extract 3~10s spoken segments from YouTube video/playlist Korean subtitles and append to CSV."""
     if logger is None:
         logger = setup_logger("build_field_dataset")
 
     yt_dlp_cmd, _ = check_dependencies(require_ffmpeg=False)
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        sub_path = _download_subtitles_for_url(
-            yt_dlp_cmd=yt_dlp_cmd,
-            url=url,
-            dest_dir=tmp_dir,
-            sub_lang=sub_lang,
-            logger=logger,
-        )
-        if not sub_path:
-            raise FileNotFoundError(
-                f"No '{sub_lang}' subtitle files (.vtt/.srt) found for URL: {url}. "
-                f"Use --auto_segment --auto_transcribe to segment directly from audio."
-            )
-        with open(sub_path, "r", encoding="utf-8-sig") as f:
-            sub_text = f.read()
-
-    cues = parse_subtitle_cues(sub_text)
-    segments = merge_subtitle_segments(
-        cues, min_duration=min_duration, max_duration=max_duration
+    target_urls = expand_playlist_urls(
+        [url],
+        yt_dlp_cmd=yt_dlp_cmd,
+        playlist_expander=playlist_expander,
+        logger=logger,
     )
-    if max_clips is not None and max_clips > 0:
-        segments = segments[:max_clips]
 
     existing_rows: List[Dict[str, str]] = []
     if os.path.exists(input_csv):
@@ -448,23 +597,53 @@ def extract_candidates_from_url(
         ]
 
     seen_keys = {(r["url"], r["start"], r["end"]) for r in existing_rows}
-
     added_rows: List[Dict[str, str]] = []
-    for seg in segments:
-        start_str = format_timestamp(seg["start"])
-        end_str = format_timestamp(seg["end"])
-        key = (url, start_str, end_str)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        row = {
-            "url": url,
-            "start": start_str,
-            "end": end_str,
-            "text": seg["text"],
-        }
-        added_rows.append(row)
-        existing_rows.append(row)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        for v_idx, target_url in enumerate(target_urls, start=1):
+            sub_dir = os.path.join(tmp_dir, f"sub_{v_idx}")
+            os.makedirs(sub_dir, exist_ok=True)
+            sub_path = _download_subtitles_for_url(
+                yt_dlp_cmd=yt_dlp_cmd,
+                url=target_url,
+                dest_dir=sub_dir,
+                sub_lang=sub_lang,
+                logger=logger,
+            )
+            if not sub_path:
+                if len(target_urls) == 1:
+                    raise FileNotFoundError(
+                        f"No '{sub_lang}' subtitle files (.vtt/.srt) found for URL: {target_url}. "
+                        f"Use --auto_segment --auto_transcribe to segment directly from audio."
+                    )
+                logger.warning(f"No '{sub_lang}' subtitles found for playlist item: {target_url}. Skipping.")
+                continue
+
+            with open(sub_path, "r", encoding="utf-8-sig") as f:
+                sub_text = f.read()
+
+            cues = parse_subtitle_cues(sub_text)
+            segments = merge_subtitle_segments(
+                cues, min_duration=min_duration, max_duration=max_duration
+            )
+            if max_clips is not None and max_clips > 0:
+                segments = segments[:max_clips]
+
+            for seg in segments:
+                start_str = format_timestamp(seg["start"])
+                end_str = format_timestamp(seg["end"])
+                key = (target_url, start_str, end_str)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                row = {
+                    "url": target_url,
+                    "start": start_str,
+                    "end": end_str,
+                    "text": seg["text"],
+                }
+                added_rows.append(row)
+                existing_rows.append(row)
 
     write_clips_csv(input_csv, existing_rows)
     logger.info(
@@ -787,6 +966,8 @@ def build_from_urls(
     skip_existing: bool = False,
     auto_segment: bool = True,
     auto_transcribe: bool = False,
+    remove_bgm: bool = False,
+    demucs_model: str = "htdemucs",
     sub_lang: str = "ko",
     min_sec: float = 3.0,
     max_sec: float = 10.0,
@@ -798,9 +979,10 @@ def build_from_urls(
     transcriber: Optional[Callable[[str], str]] = None,
     audio_fetcher: Optional[Callable[[str, str, int], Tuple[np.ndarray, int]]] = None,
     subtitle_fetcher: Optional[Callable[[str, str], Optional[str]]] = None,
+    playlist_expander: Optional[Callable[[str], List[str]]] = None,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
-    """Batch-process regular YouTube & Shorts URLs into field WAVs and field_manifest.csv."""
+    """Batch-process regular YouTube, Shorts, and Playlist URLs into field WAVs & manifest."""
     if logger is None:
         logger = setup_logger("build_field_dataset")
 
@@ -811,6 +993,15 @@ def build_from_urls(
     ffmpeg_bin: Optional[str] = None
     if audio_fetcher is None:
         yt_dlp_cmd, ffmpeg_bin = check_dependencies(require_ffmpeg=True)
+
+    urls = expand_playlist_urls(
+        urls,
+        yt_dlp_cmd=yt_dlp_cmd,
+        playlist_expander=playlist_expander,
+        logger=logger,
+    )
+    if not urls:
+        raise ValueError("No video URLs found after expanding playlist(s).")
 
     os.makedirs(output_dir, exist_ok=True)
     processed_clips: List[Dict[str, Any]] = []
@@ -854,8 +1045,11 @@ def build_from_urls(
                 )
                 continue
 
+            full_wav_path = os.path.join(tmp_dir, f"full_{u_idx:03d}.wav")
             if audio_fetcher is not None:
                 wav_array, sr = audio_fetcher(url, tmp_dir, u_idx)
+                if remove_bgm:
+                    sf.write(full_wav_path, np.asarray(wav_array, dtype=np.float32), sr, subtype="PCM_16")
             else:
                 assert yt_dlp_cmd is not None and ffmpeg_bin is not None
                 raw_audio_path = _download_source_audio(
@@ -865,7 +1059,6 @@ def build_from_urls(
                     idx=u_idx,
                     logger=logger,
                 )
-                full_wav_path = os.path.join(tmp_dir, f"full_{u_idx:03d}.wav")
                 _convert_to_full_wav(
                     ffmpeg_bin=ffmpeg_bin,
                     src_audio_path=raw_audio_path,
@@ -875,6 +1068,23 @@ def build_from_urls(
                 wav_array, sr = sf.read(full_wav_path, dtype="float32")
                 if wav_array.ndim > 1:
                     wav_array = np.mean(wav_array, axis=1)
+
+            if remove_bgm:
+                demucs_work = os.path.join(tmp_dir, f"demucs_{u_idx}")
+                vocals_out = os.path.join(tmp_dir, f"vocals_{u_idx:03d}.wav")
+                clean_path, used_demucs = separate_vocals_with_demucs(
+                    input_wav=full_wav_path,
+                    output_wav=vocals_out,
+                    work_dir=demucs_work,
+                    model_name=demucs_model,
+                    sample_rate=sr,
+                    ffmpeg_bin=ffmpeg_bin,
+                    logger=logger,
+                )
+                if used_demucs:
+                    wav_array, sr = sf.read(clean_path, dtype="float32")
+                    if wav_array.ndim > 1:
+                        wav_array = np.mean(wav_array, axis=1)
 
             if sub_segments:
                 logger.info(
@@ -971,6 +1181,8 @@ def build_field_dataset(
     sample_rate: int = 16000,
     skip_existing: bool = False,
     auto_transcribe: bool = False,
+    remove_bgm: bool = False,
+    demucs_model: str = "htdemucs",
     asr_model_id: str = "Qwen/Qwen3-ASR-1.7B-hf",
     asr_model_family: Optional[str] = None,
     language: str = "Korean",
@@ -1040,6 +1252,20 @@ def build_field_dataset(
                     end_sec=end_sec,
                     sample_rate=sample_rate,
                 )
+                if remove_bgm:
+                    demucs_work = os.path.join(tmp_dir, f"demucs_clip_{idx}")
+                    vocals_out = os.path.join(tmp_dir, f"vocals_clip_{idx:03d}.wav")
+                    clean_path, used_demucs = separate_vocals_with_demucs(
+                        input_wav=out_wav_path,
+                        output_wav=vocals_out,
+                        work_dir=demucs_work,
+                        model_name=demucs_model,
+                        sample_rate=sample_rate,
+                        ffmpeg_bin=ffmpeg_bin,
+                        logger=logger,
+                    )
+                    if used_demucs:
+                        shutil.copy2(clean_path, out_wav_path)
                 logger.info(
                     f"[{idx}/{len(rows)}] Saved {rel_wav_path} "
                     f"({start_sec:.2f}s -> {end_sec:.2f}s, {sample_rate}Hz Mono PCM16)"
@@ -1111,6 +1337,17 @@ def parse_args() -> argparse.Namespace:
         "--auto_segment",
         action="store_true",
         help="Automatically split subtitle-less audio into 3~10s speech chunks via RMS energy threshold",
+    )
+    parser.add_argument(
+        "--remove_bgm",
+        action="store_true",
+        help="Isolate vocals using Demucs (--two-stems=vocals) to strip background music before saving 16kHz PCM16 WAV",
+    )
+    parser.add_argument(
+        "--demucs_model",
+        type=str,
+        default="htdemucs",
+        help="Demucs model name for --remove_bgm (default: htdemucs)",
     )
     parser.add_argument(
         "--sub_lang",
@@ -1186,6 +1423,8 @@ def main() -> None:
                 skip_existing=args.skip_existing,
                 auto_segment=args.auto_segment,
                 auto_transcribe=args.auto_transcribe,
+                remove_bgm=args.remove_bgm,
+                demucs_model=args.demucs_model,
                 sub_lang=args.sub_lang,
                 min_sec=args.min_sec,
                 max_sec=args.max_sec,
@@ -1199,15 +1438,17 @@ def main() -> None:
             return
 
         if args.extract_from_url:
-            if args.auto_segment:
+            if args.auto_segment or args.remove_bgm:
                 build_from_urls(
                     urls=[args.extract_from_url],
                     output_dir=args.output_dir,
                     manifest_path=args.manifest_path,
                     sample_rate=args.sample_rate,
                     skip_existing=args.skip_existing,
-                    auto_segment=True,
+                    auto_segment=args.auto_segment or args.remove_bgm,
                     auto_transcribe=args.auto_transcribe,
+                    remove_bgm=args.remove_bgm,
+                    demucs_model=args.demucs_model,
                     sub_lang=args.sub_lang,
                     min_sec=args.min_sec,
                     max_sec=args.max_sec,
@@ -1242,6 +1483,8 @@ def main() -> None:
             sample_rate=args.sample_rate,
             skip_existing=args.skip_existing,
             auto_transcribe=args.auto_transcribe,
+            remove_bgm=args.remove_bgm,
+            demucs_model=args.demucs_model,
             asr_model_id=args.asr_model_id,
             asr_model_family=args.asr_model_family,
             language=args.language,

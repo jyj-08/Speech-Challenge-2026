@@ -19,12 +19,15 @@ from src.build_field_dataset import (
     build_field_dataset,
     build_from_urls,
     detect_speech_segments,
+    expand_playlist_urls,
     extract_candidates_from_url,
+    is_playlist_url,
     load_clips_csv,
     load_urls_file,
     merge_subtitle_segments,
     parse_subtitle_cues,
     parse_timestamp_seconds,
+    separate_vocals_with_demucs,
 )
 from src.eval_robustness import load_custom_audio_manifest
 from src.analyze_domain_realism import run_domain_realism_analysis
@@ -339,6 +342,100 @@ def test_build_from_urls_auto_segment_and_auto_transcribe(tmp_path):
     # Must be directly readable by eval_robustness custom manifest loader
     loaded_for_eval = load_custom_audio_manifest(str(manifest_path), target_sr=16000)
     assert len(loaded_for_eval) == 4
+
+
+def test_is_playlist_url_and_expand_playlist():
+    """Verify playlist URL detection and flat-playlist JSON expansion."""
+    assert is_playlist_url("https://www.youtube.com/playlist?list=PL_TEST_123")
+    assert is_playlist_url("https://youtube.com/playlist?list=PL_XYZ")
+    assert not is_playlist_url("https://www.youtube.com/watch?v=ABC123&list=RDABC123")
+    assert not is_playlist_url("https://www.youtube.com/shorts/SHORT_123")
+
+    fake_json = json.dumps({
+        "entries": [
+            {"id": "VID_A", "webpage_url": "https://www.youtube.com/watch?v=VID_A"},
+            {"id": "VID_B", "url": "VID_B"},
+        ]
+    })
+
+    class _FakeProc:
+        returncode = 0
+        stdout = fake_json
+        stderr = ""
+
+    with patch("src.build_field_dataset.subprocess.run", return_value=_FakeProc()):
+        expanded = expand_playlist_urls(
+            [
+                "https://youtube.com/playlist?list=PL_TEST_123",
+                "https://www.youtube.com/shorts/SHORT_123",
+            ],
+            yt_dlp_cmd=["yt-dlp"],
+        )
+
+    assert expanded == [
+        "https://www.youtube.com/watch?v=VID_A",
+        "https://www.youtube.com/watch?v=VID_B",
+        "https://www.youtube.com/shorts/SHORT_123",
+    ]
+
+
+def test_separate_vocals_with_demucs_fallback_when_missing(tmp_path):
+    """Verify --remove_bgm falls back gracefully to original WAV when demucs is absent."""
+    in_wav = tmp_path / "orig.wav"
+    out_wav = tmp_path / "vocals_16k.wav"
+    sf.write(in_wav, np.zeros(16000, dtype=np.float32), 16000, subtype="PCM_16")
+
+    with patch("src.build_field_dataset.resolve_demucs_cmd", return_value=None):
+        res_path, used = separate_vocals_with_demucs(
+            input_wav=str(in_wav),
+            output_wav=str(out_wav),
+            work_dir=str(tmp_path / "work"),
+        )
+
+    assert used is False
+    assert res_path == str(in_wav)
+    assert not out_wav.exists()
+
+
+def test_separate_vocals_with_demucs_converts_to_16k_mono(tmp_path):
+    """Verify Demucs vocals stem is resampled and saved as 16kHz Mono 16-bit PCM WAV."""
+    in_wav = tmp_path / "orig.wav"
+    out_wav = tmp_path / "vocals_16k.wav"
+    work_dir = tmp_path / "work"
+    sf.write(in_wav, np.zeros(16000, dtype=np.float32), 16000, subtype="PCM_16")
+
+    def _fake_demucs_run(cmd, capture_output=True, text=True, check=False):
+        assert "--two-stems=vocals" in cmd
+        assert "htdemucs" in cmd
+        out_idx = cmd.index("-o") + 1
+        demucs_out = cmd[out_idx]
+        vocals_dir = os.path.join(demucs_out, "htdemucs", "orig")
+        os.makedirs(vocals_dir, exist_ok=True)
+        # Write 44.1kHz stereo vocals.wav as Demucs normally produces
+        stereo = np.ones((44100, 2), dtype=np.float32) * 0.1
+        sf.write(os.path.join(vocals_dir, "vocals.wav"), stereo, 44100, subtype="PCM_16")
+
+        class _Ok:
+            returncode = 0
+            stderr = ""
+        return _Ok()
+
+    with patch("src.build_field_dataset.resolve_demucs_cmd", return_value=["demucs"]):
+        with patch("src.build_field_dataset.subprocess.run", side_effect=_fake_demucs_run):
+            res_path, used = separate_vocals_with_demucs(
+                input_wav=str(in_wav),
+                output_wav=str(out_wav),
+                work_dir=str(work_dir),
+                sample_rate=16000,
+                ffmpeg_bin=None,
+            )
+
+    assert used is True
+    assert res_path == str(out_wav)
+    info = sf.info(out_wav)
+    assert info.samplerate == 16000
+    assert info.channels == 1
+    assert info.subtype == "PCM_16"
 
 
 if __name__ == "__main__":
