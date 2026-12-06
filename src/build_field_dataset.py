@@ -13,9 +13,9 @@ Supports five workflows:
      Analyzes waveform short-time RMS energy to extract 3~10s valid speech chunks,
      dropping short <2s sound-effect bursts and splitting >10s spans into 8~10s chunks.
   4. Screen Hard-Sub OCR (--ocr_subtitles / --enrich_manifest):
-     Extracts hardcoded Korean subtitles from video frames (0.7s interval, bottom
-     55%~92% crop) via EasyOCR + OpenCV, merges duplicate frame reads, and marks
-     status='ocr_extracted' (prioritized ahead of AI draft transcription).
+     Extracts hardcoded Korean subtitles from video frames (0.7s interval,
+     45%~92% crop) via EasyOCR + OpenCV, merges duplicate frame reads, and marks
+     status='ocr_extracted' as Priority 1 ahead of YouTube subtitles & AI draft.
   5. AI Draft Transcription (--auto_transcribe):
      Transcribes remaining WAV clips lacking text via Qwen/Qwen3-ASR-1.7B-hf
      (auto-detecting CPU/CUDA and 4-bit QLoRA), fills draft transcripts, marks
@@ -30,11 +30,13 @@ import html
 import importlib.util
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
@@ -553,21 +555,62 @@ def detect_speech_segments(
     return final_chunks
 
 
+def _expand_sub_lang_spec(sub_lang: str) -> str:
+    """Expand bare 'ko' to 'ko,ko-KR,ko.*' so both manual and regional auto-captions are matched."""
+    val = str(sub_lang or "").strip()
+    if not val or val.lower() == "ko":
+        return "ko,ko-KR,ko.*"
+    return val
+
+
+def _select_preferred_subtitle_file(dest_dir: str) -> Optional[str]:
+    """Select best downloaded subtitle file, prioritizing primary .ko over .ko-orig."""
+    files = [
+        fn for fn in os.listdir(dest_dir)
+        if fn.endswith((".vtt", ".srt")) and os.path.getsize(os.path.join(dest_dir, fn)) > 0
+    ]
+    if not files:
+        return None
+
+    def _priority_key(fname: str) -> Tuple[int, int, str]:
+        low = fname.lower()
+        is_orig = 1 if "-orig." in low else 0
+        if ".ko." in low:
+            lang_rank = 0
+        elif ".ko-kr." in low:
+            lang_rank = 1
+        elif ".ko-" in low:
+            lang_rank = 2
+        else:
+            lang_rank = 3
+        ext_rank = 0 if low.endswith(".srt") else 1
+        return (is_orig, lang_rank, ext_rank, fname)
+
+    files.sort(key=_priority_key)
+    return os.path.join(dest_dir, files[0])
+
+
 def _download_subtitles_for_url(
     yt_dlp_cmd: List[str],
     url: str,
     dest_dir: str,
-    sub_lang: str = "ko",
+    sub_lang: str = "ko,ko-KR,ko.*",
+    request_delay_range: Tuple[float, float] = (1.5, 2.5),
+    retry_backoff_sec: float = 4.0,
+    max_retries: int = 1,
+    sleep_fn: Optional[Callable[[float], None]] = None,
     logger: Optional[Any] = None,
 ) -> Optional[str]:
-    """Download Korean subtitles (.vtt/.srt) without media; return path or None if absent."""
+    """Download Korean subtitles (.vtt/.srt) with pacing delay and 429 retry."""
+    sleeper = sleep_fn or time.sleep
+    lang_spec = _expand_sub_lang_spec(sub_lang)
     out_tmpl = os.path.join(dest_dir, "subtitle.%(ext)s")
     cmd = [
         *yt_dlp_cmd,
-        "--write-auto-sub",
-        "--write-sub",
-        "--sub-lang",
-        sub_lang,
+        "--write-subs",
+        "--write-auto-subs",
+        "--sub-langs",
+        lang_spec,
         "--sub-format",
         "vtt/srt/best",
         "--skip-download",
@@ -578,20 +621,39 @@ def _download_subtitles_for_url(
         out_tmpl,
         url,
     ]
-    if logger:
-        logger.info(f"Checking '{sub_lang}' subtitles via yt-dlp: {url}")
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        if logger:
-            logger.warning(f"yt-dlp subtitle check returned non-zero for '{url}': {proc.stderr.strip()}")
+
+    for attempt in range(max_retries + 1):
+        if attempt == 0:
+            low_d, high_d = request_delay_range
+            if high_d > 0.0:
+                delay = random.uniform(max(0.0, low_d), max(low_d, high_d))
+                if delay > 0.0:
+                    sleeper(delay)
+        else:
+            if logger:
+                logger.warning(
+                    f"HTTP 429 detected for '{url}'; backing off {retry_backoff_sec:g}s before retry ({attempt}/{max_retries})..."
+                )
+            sleeper(retry_backoff_sec)
+
+        if logger and attempt == 0:
+            logger.info(f"Checking '{lang_spec}' subtitles via yt-dlp: {url}")
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        selected = _select_preferred_subtitle_file(dest_dir)
+        if selected is not None:
+            return selected
+
+        stderr_txt = (proc.stderr or "").strip()
+        is_rate_limited = ("429" in stderr_txt) or ("too many requests" in stderr_txt.lower())
+        if is_rate_limited and attempt < max_retries:
+            continue
+
+        if proc.returncode != 0 and logger and stderr_txt:
+            logger.warning(f"yt-dlp subtitle check returned non-zero for '{url}': {stderr_txt}")
         return None
 
-    candidates = [
-        os.path.join(dest_dir, fn)
-        for fn in sorted(os.listdir(dest_dir))
-        if fn.endswith((".vtt", ".srt"))
-    ]
-    return candidates[0] if candidates else None
+    return _select_preferred_subtitle_file(dest_dir)
 
 
 def extract_candidates_from_url(
@@ -807,10 +869,10 @@ def create_easyocr_reader(
 
 def crop_subtitle_region(
     frame: np.ndarray,
-    crop_top_ratio: float = 0.55,
+    crop_top_ratio: float = 0.45,
     crop_bottom_ratio: float = 0.92,
 ) -> np.ndarray:
-    """Crop bottom subtitle region (default 55%~92% height) to exclude top logos/headlines."""
+    """Crop subtitle region (default 45%~92% height) covering Shorts center & bottom hardsubs."""
     if frame is None or frame.ndim < 2 or frame.shape[0] == 0 or frame.shape[1] == 0:
         raise ValueError("Invalid video frame for subtitle cropping.")
     height = frame.shape[0]
@@ -979,7 +1041,7 @@ def extract_ocr_subtitle_for_clip(
     end_sec: float,
     reader: Any,
     interval_sec: float = 0.7,
-    crop_top_ratio: float = 0.55,
+    crop_top_ratio: float = 0.45,
     crop_bottom_ratio: float = 0.92,
     frame_sampler: Optional[Callable[[str, float, float, float], List[Tuple[float, np.ndarray]]]] = None,
 ) -> str:
@@ -1273,18 +1335,22 @@ def _apply_ocr_subtitles(
     items: List[Dict[str, Any]],
     ocr_reader: Optional[Any] = None,
     interval_sec: float = 0.7,
-    crop_top_ratio: float = 0.55,
+    crop_top_ratio: float = 0.45,
     crop_bottom_ratio: float = 0.92,
     overwrite_all: bool = False,
+    prioritize_ocr: bool = True,
+    min_korean_chars: int = 3,
     frame_sampler: Optional[Callable[[str, float, float, float], List[Tuple[float, np.ndarray]]]] = None,
     logger: Optional[Any] = None,
 ) -> int:
-    """Populate clips lacking subtitle_ok/manual_ok text via screen-subtitle OCR."""
+    """Priority 1 screen-subtitle OCR across clips; preserves fallback subtitle_ok if OCR yields <3 Korean chars."""
     targets: List[Dict[str, Any]] = []
     for item in items:
         status = str(item.get("status") or "").strip()
         text = str(item.get("text") or "").strip()
-        is_protected = (status in ("subtitle_ok", "manual_ok")) and bool(text)
+        if status == "filtered_studio_speech":
+            continue
+        is_protected = (status == "manual_ok" if prioritize_ocr else status in ("subtitle_ok", "manual_ok")) and bool(text)
         if not overwrite_all and is_protected:
             continue
         video_path = item.get("video_path")
@@ -1301,13 +1367,16 @@ def _apply_ocr_subtitles(
 
     if logger:
         logger.info(
-            f"\n[Screen OCR Subtitles] {len(targets)}개 클립 대상 화면 하단 자막 OCR 추출을 시작합니다 "
+            f"\n[Priority 1 - Screen OCR Subtitles] {len(targets)}개 클립 대상 화면 자막 OCR 추출 시작 "
             f"(interval={interval_sec:g}s, crop={int(crop_top_ratio * 100)}%~{int(crop_bottom_ratio * 100)}%)..."
         )
 
-    extracted_count = 0
+    # Save Priority 2 fallbacks before staging OCR reads for watermark stripping
+    fallbacks: List[Tuple[Dict[str, Any], str, str]] = []
     for item in targets:
-        ocr_text = extract_ocr_subtitle_for_clip(
+        orig_text = str(item.get("text") or "")
+        orig_status = str(item.get("status") or "")
+        ocr_raw = extract_ocr_subtitle_for_clip(
             video_path=str(item["video_path"]),
             start_sec=float(item["start"]),
             end_sec=float(item["end"]),
@@ -1317,16 +1386,44 @@ def _apply_ocr_subtitles(
             crop_bottom_ratio=crop_bottom_ratio,
             frame_sampler=frame_sampler,
         )
-        if ocr_text:
-            item["text"] = ocr_text
+        fallbacks.append((item, orig_text, orig_status))
+        item["text"] = ocr_raw
+        item["status"] = "ocr_extracted" if ocr_raw else "needs_transcription"
+
+    # Strip repeated watermarks and static title banners across OCR reads per video
+    strip_repeated_video_watermarks(targets, logger=logger)
+
+    extracted_count = 0
+    for item, orig_text, orig_status in fallbacks:
+        rel = item.get("rel_wav_path") or item.get("audio_filepath")
+        cleaned_ocr = clean_field_transcript(item.get("text", ""))
+        bad_ocr, ocr_reason = is_non_speech_or_hallucinated(
+            cleaned_ocr, min_korean_chars=min_korean_chars
+        )
+        if not bad_ocr:
+            item["text"] = cleaned_ocr
             item["status"] = "ocr_extracted"
             extracted_count += 1
             if logger:
-                rel = item.get("rel_wav_path") or item.get("audio_filepath")
-                logger.info(f"  [ocr_extracted] {rel} -> \"{ocr_text}\"")
-        elif logger:
-            rel = item.get("rel_wav_path") or item.get("audio_filepath")
-            logger.info(f"  [OCR 미검출 - 기존 상태 유지] {rel} (status={item.get('status')})")
+                if orig_status == "subtitle_ok" and orig_text:
+                    logger.info(f"  [ocr_extracted - YouTube자막 대체] {rel} -> \"{cleaned_ocr}\"")
+                else:
+                    logger.info(f"  [ocr_extracted] {rel} -> \"{cleaned_ocr}\"")
+        else:
+            if orig_text and orig_status in ("subtitle_ok", "manual_ok", "ai_draft_needs_review"):
+                item["text"] = orig_text
+                item["status"] = orig_status
+                if logger:
+                    logger.info(
+                        f"  [OCR 미검출/무효({ocr_reason}) -> {orig_status} 유지] {rel}"
+                    )
+            else:
+                item["text"] = ""
+                item["status"] = "needs_transcription"
+                if logger:
+                    logger.info(
+                        f"  [OCR 미검출/무효({ocr_reason}) -> ASR 폴백 대기] {rel}"
+                    )
 
     return extracted_count
 
@@ -1809,9 +1906,11 @@ def enrich_manifest_with_ocr(
     video_cache_dir: str = "data/video_cache",
     ocr_subtitles: bool = True,
     ocr_interval: float = 0.7,
-    ocr_crop_top: float = 0.55,
+    ocr_crop_top: float = 0.45,
     ocr_crop_bottom: float = 0.92,
     overwrite_all: bool = False,
+    prioritize_ocr: bool = True,
+    min_korean_chars: int = 3,
     filter_radio_only: bool = False,
     min_radio_band_pct: float = 62.0,
     max_high_freq_pct: float = 18.0,
@@ -1910,7 +2009,11 @@ def enrich_manifest_with_ocr(
         is_target = (
             ocr_subtitles
             and item["status"] != "filtered_studio_speech"
-            and (overwrite_all or item["status"] not in ("subtitle_ok", "manual_ok") or not item["text"])
+            and (
+                overwrite_all
+                or (item["status"] != "manual_ok" if prioritize_ocr else item["status"] not in ("subtitle_ok", "manual_ok"))
+                or not item["text"]
+            )
         )
 
         meta = sources_meta.get(rel_path)
@@ -1998,6 +2101,8 @@ def enrich_manifest_with_ocr(
             crop_top_ratio=ocr_crop_top,
             crop_bottom_ratio=ocr_crop_bottom,
             overwrite_all=overwrite_all,
+            prioritize_ocr=prioritize_ocr,
+            min_korean_chars=min_korean_chars,
             frame_sampler=frame_sampler,
             logger=logger,
         )
@@ -2100,7 +2205,7 @@ def build_from_urls(
     ocr_subtitles: bool = False,
     video_cache_dir: str = "data/video_cache",
     ocr_interval: float = 0.7,
-    ocr_crop_top: float = 0.55,
+    ocr_crop_top: float = 0.45,
     ocr_crop_bottom: float = 0.92,
     ocr_overwrite_all: bool = False,
     ocr_reader: Optional[Any] = None,
@@ -2148,6 +2253,7 @@ def build_from_urls(
 
     os.makedirs(output_dir, exist_ok=True)
     processed_clips: List[Dict[str, Any]] = []
+    per_video_sub_counts: List[Tuple[str, int, str]] = []
     next_clip_idx = 1
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -2244,8 +2350,9 @@ def build_from_urls(
 
             if sub_segments:
                 logger.info(
-                    f"Found {len(sub_segments)} subtitle segment(s) ({min_sec:g}~{max_sec:g}s) for '{url}'."
+                    f"[Priority 2 Candidate - YouTube Subtitle] Found {len(sub_segments)} subtitle segment(s) ({min_sec:g}~{max_sec:g}s) for '{url}'."
                 )
+                per_video_sub_counts.append((url, len(sub_segments), "subtitle_ok"))
                 total_samples = len(wav_array)
                 for seg in sub_segments:
                     clip_name = f"clip_{next_clip_idx:03d}.wav"
@@ -2274,6 +2381,7 @@ def build_from_urls(
                 logger.info(
                     f"No '{sub_lang}' subtitles available; running energy-based VAD segmentation (--auto_segment)..."
                 )
+                per_video_sub_counts.append((url, 0, "auto_segment"))
                 vad_segments = detect_speech_segments(
                     wav_array,
                     sample_rate=sr,
@@ -2300,7 +2408,7 @@ def build_from_urls(
                 processed_clips.extend(seg_items)
                 next_clip_idx += len(seg_items)
 
-    # 3. Screen Hard-Sub OCR for clips without subtitle_ok (prioritized over AI ASR draft)
+    # 3. Priority 1: Screen Hard-Sub OCR across ALL clips (falls back to Priority 2 subtitle_ok or Priority 3 ASR)
     if ocr_subtitles:
         _apply_ocr_subtitles(
             items=processed_clips,
@@ -2309,25 +2417,11 @@ def build_from_urls(
             crop_top_ratio=ocr_crop_top,
             crop_bottom_ratio=ocr_crop_bottom,
             overwrite_all=ocr_overwrite_all,
+            prioritize_ocr=True,
+            min_korean_chars=min_korean_chars,
             frame_sampler=frame_sampler,
             logger=logger,
         )
-        if sanitize_text:
-            strip_repeated_video_watermarks(processed_clips, logger=logger)
-            for item in processed_clips:
-                if item.get("status") == "ocr_extracted":
-                    cleaned_ocr = clean_field_transcript(item.get("text", ""))
-                    bad_ocr, ocr_reason = is_non_speech_or_hallucinated(
-                        cleaned_ocr, min_korean_chars=min_korean_chars
-                    )
-                    if bad_ocr:
-                        logger.info(
-                            f"  [OCR 무효화 -> ASR 폴백] {item['rel_wav_path']} | reason={ocr_reason} | raw=\"{cleaned_ocr}\""
-                        )
-                        item["text"] = ""
-                        item["status"] = "needs_transcription"
-                    else:
-                        item["text"] = cleaned_ocr
 
     # 4. AI Draft Transcription for clips still lacking text
     if auto_transcribe:
@@ -2396,6 +2490,26 @@ def build_from_urls(
     _save_sources_metadata(manifest_path, final_clips)
     if prune_audio or auto_pruned_needed:
         prune_unused_field_audio(manifest_path=manifest_path, audio_dir=output_dir, logger=logger)
+    if per_video_sub_counts:
+        logger.info("\n[Per-Video Extraction Summary (Priority: 1.OCR -> 2.YouTube Sub -> 3.ASR)]")
+        for v_url, sub_cnt, mode in per_video_sub_counts:
+            kept_for_url = sum(1 for it in final_clips if it.get("url") == v_url)
+            ocr_kept = sum(
+                1 for it in final_clips
+                if it.get("url") == v_url and it.get("status") == "ocr_extracted"
+            )
+            sub_kept = sum(
+                1 for it in final_clips
+                if it.get("url") == v_url and it.get("status") == "subtitle_ok"
+            )
+            asr_kept = sum(
+                1 for it in final_clips
+                if it.get("url") == v_url and it.get("status") == "ai_draft_needs_review"
+            )
+            logger.info(
+                f"  - {v_url}: ocr_extracted={ocr_kept} | subtitle_ok={sub_kept} (raw_sub={sub_cnt}) | "
+                f"ai_draft={asr_kept} | total_kept={kept_for_url} ({mode})"
+            )
     logger.info(
         f"Manifest saved: {manifest_path} ({len(manifest_entries)} clip(s))."
     )
@@ -2419,7 +2533,7 @@ def build_field_dataset(
     ocr_subtitles: bool = False,
     video_cache_dir: str = "data/video_cache",
     ocr_interval: float = 0.7,
-    ocr_crop_top: float = 0.55,
+    ocr_crop_top: float = 0.45,
     ocr_crop_bottom: float = 0.92,
     ocr_overwrite_all: bool = False,
     ocr_reader: Optional[Any] = None,
@@ -2647,8 +2761,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--sub_lang",
         type=str,
-        default="ko",
-        help="Subtitle language code (default: ko)",
+        default="ko,ko-KR,ko.*",
+        help="Subtitle language code pattern (default: ko,ko-KR,ko.*)",
     )
     parser.add_argument("--min_sec", type=float, default=3.0, help="Min candidate clip length in seconds")
     parser.add_argument("--max_sec", type=float, default=10.0, help="Max candidate clip length in seconds")
@@ -2704,7 +2818,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ocr_subtitles",
         action="store_true",
-        help="Extract hardcoded screen subtitles (bottom 55%%~92%% frame region) via EasyOCR + OpenCV",
+        help="Extract hardcoded screen subtitles (45%%~92%% frame region) via EasyOCR + OpenCV as Priority 1",
     )
     parser.add_argument(
         "--enrich_manifest",
@@ -2727,8 +2841,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ocr_crop_top",
         type=float,
-        default=0.55,
-        help="Top height ratio for bottom subtitle crop (default: 0.55)",
+        default=0.45,
+        help="Top height ratio for subtitle crop (default: 0.45)",
     )
     parser.add_argument(
         "--ocr_crop_bottom",

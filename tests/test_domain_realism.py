@@ -16,6 +16,7 @@ if parent_dir not in sys.path:
 from unittest.mock import patch
 
 from src.build_field_dataset import (
+    _download_subtitles_for_url,
     build_field_dataset,
     build_from_urls,
     classify_radio_clip,
@@ -482,11 +483,11 @@ def test_ocr_subtitle_extraction_priority_and_enrich_manifest(tmp_path):
     def _make_dummy_frame(ts_sec: float, has_bottom_text: bool = True) -> np.ndarray:
         img = Image.new("RGB", (640, 360), color=(0, 0, 0))
         draw = ImageDraw.Draw(img)
-        # Top headline decoy (y < 55% of 360 = 198): should be cropped out
+        # Top headline decoy (y < 45% of 360 = 162): should be cropped out
         draw.rectangle([20, 20, 420, 70], fill=(255, 255, 255))
         draw.text((30, 35), "TOP_NEWS_HEADLINE", fill=(0, 0, 0))
         if has_bottom_text:
-            # Bottom subtitle band (55%~92% of 360 = 198..331)
+            # Center & bottom subtitle band (45%~92% of 360 = 162..331)
             tag_val = 100 if ts_sec < 1.8 else 200
             draw.rectangle([80, 240, 560, 295], fill=(tag_val, tag_val, tag_val))
             draw.text((100, 255), f"SUB_{tag_val}", fill=(0, 0, 0))
@@ -494,8 +495,8 @@ def test_ocr_subtitle_extraction_priority_and_enrich_manifest(tmp_path):
 
     class _FakeOCRReader:
         def readtext(self, cropped_frame, detail=1, paragraph=False):
-            # Confirm top decoy white bar (255) was removed by crop
-            assert cropped_frame.shape[0] == int(round(360 * 0.92)) - int(round(360 * 0.55))
+            # Confirm top decoy white bar (255) was removed by 45%~92% crop
+            assert cropped_frame.shape[0] == int(round(360 * 0.92)) - int(round(360 * 0.45))
             peak = int(cropped_frame.max())
             if peak == 0:
                 return []
@@ -510,6 +511,8 @@ def test_ocr_subtitle_extraction_priority_and_enrich_manifest(tmp_path):
     reader = _FakeOCRReader()
     fake_video = tmp_path / "dummy_video.mp4"
     fake_video.write_bytes(b"fake_mp4")
+    empty_video = tmp_path / "no_hardsub_video.mp4"
+    empty_video.write_bytes(b"fake_mp4_no_text")
 
     def _fake_sampler(video_path: str, start_sec: float, end_sec: float, interval_sec: float):
         assert interval_sec == pytest.approx(0.7)
@@ -530,16 +533,23 @@ def test_ocr_subtitle_extraction_priority_and_enrich_manifest(tmp_path):
     )
     assert ocr_text == "본부 여기는 알파원 지원 사격 요청"
 
-    # End-to-end build_from_urls: OCR should fill VAD clip before auto_transcribe runs
+    # Priority 1 OCR must overwrite YouTube subtitle when screen text >= 3 Hangul chars,
+    # while preserving YouTube subtitle fallback when screen text is absent.
     out_dir = tmp_path / "field_audio"
     manifest_csv = tmp_path / "field_manifest.csv"
     sr = 16000
     t_axis = np.linspace(0, 4.0, 4 * sr, endpoint=False)
     active_wav = (0.3 * np.sin(2 * np.pi * 440.0 * t_axis)).astype(np.float32)
 
+    sub_srt = tmp_path / "sub.ko.srt"
+    sub_srt.write_text("1\n00:00:00,000 --> 00:00:03,800\n유튜브 오인식 자동자막\n", encoding="utf-8")
+
     asr_calls = []
     entries = build_from_urls(
-        urls=["https://www.youtube.com/shorts/TEST_OCR_1"],
+        urls=[
+            "https://www.youtube.com/shorts/TEST_OCR_PRIO_1",
+            "https://www.youtube.com/shorts/TEST_SUB_FALLBACK_2",
+        ],
         output_dir=str(out_dir),
         manifest_path=str(manifest_csv),
         sample_rate=sr,
@@ -548,23 +558,27 @@ def test_ocr_subtitle_extraction_priority_and_enrich_manifest(tmp_path):
         ocr_subtitles=True,
         ocr_reader=reader,
         audio_fetcher=lambda url, d, i: (active_wav, sr),
-        subtitle_fetcher=lambda url, d: None,
-        video_fetcher=lambda url, d, i: str(fake_video),
+        subtitle_fetcher=lambda url, d: str(sub_srt),
+        video_fetcher=lambda url, d, i: str(fake_video if "PRIO_1" in url else empty_video),
         frame_sampler=_fake_sampler,
         transcriber=lambda p: (asr_calls.append(p) or "fallback_asr"),
     )
-    assert len(entries) == 1
+    assert len(entries) == 2
     assert entries[0]["status"] == "ocr_extracted"
     assert entries[0]["text"] == "본부 여기는 알파원 지원 사격 요청"
-    assert asr_calls == []  # ASR skipped because OCR already filled text
+    assert entries[1]["status"] == "subtitle_ok"
+    assert entries[1]["text"] == "유튜브 오인식 자동자막"
+    assert asr_calls == []  # ASR skipped because Priorities 1 & 2 covered both clips
 
-    # Enrich existing manifest containing subtitle_ok + ai_draft_needs_review + needs_manual_text
+    # Enrich existing manifest: OCR overwrites subtitle_ok when screen text exists,
+    # and keeps subtitle_ok when screen text is absent.
     enrich_manifest = tmp_path / "enrich_manifest.csv"
     with open(enrich_manifest, "w", encoding="utf-8", newline="") as f:
         f.write("audio_filepath,text,status\n")
-        f.write(f"{out_dir / 'c1.wav'},기존 자막 텍스트,subtitle_ok\n")
+        f.write(f"{out_dir / 'c1.wav'},기존 유튜브 자동자막,subtitle_ok\n")
         f.write(f"{out_dir / 'c2.wav'},야 야 야,ai_draft_needs_review\n")
         f.write(f"{out_dir / 'c3.wav'},,needs_manual_text\n")
+        f.write(f"{out_dir / 'c4.wav'},화면자막 없는 폴백자막,subtitle_ok\n")
 
     sources_path = tmp_path / "enrich_manifest.sources.json"
     with open(sources_path, "w", encoding="utf-8") as f:
@@ -572,6 +586,7 @@ def test_ocr_subtitle_extraction_priority_and_enrich_manifest(tmp_path):
             str(out_dir / "c1.wav").replace("\\", "/"): {"url": "u1", "start": 0.0, "end": 2.0, "video_path": str(fake_video)},
             str(out_dir / "c2.wav").replace("\\", "/"): {"url": "u2", "start": 0.0, "end": 1.0, "video_path": str(fake_video)},
             str(out_dir / "c3.wav").replace("\\", "/"): {"url": "u3", "start": 2.0, "end": 3.0, "video_path": str(fake_video)},
+            str(out_dir / "c4.wav").replace("\\", "/"): {"url": "u4", "start": 0.0, "end": 2.0, "video_path": str(empty_video)},
         }, f)
 
     enriched = enrich_manifest_with_ocr(
@@ -579,11 +594,14 @@ def test_ocr_subtitle_extraction_priority_and_enrich_manifest(tmp_path):
         ocr_reader=reader,
         frame_sampler=_fake_sampler,
     )
-    assert enriched[0] == {"audio_filepath": str(out_dir / "c1.wav").replace("\\", "/"), "text": "기존 자막 텍스트", "status": "subtitle_ok"}
+    assert enriched[0]["status"] == "ocr_extracted"
+    assert enriched[0]["text"] == "본부 여기는 알파원"
     assert enriched[1]["status"] == "ocr_extracted"
     assert enriched[1]["text"] == "본부 여기는 알파원"
     assert enriched[2]["status"] == "ocr_extracted"
     assert enriched[2]["text"] == "지원 사격 요청"
+    assert enriched[3]["status"] == "subtitle_ok"
+    assert enriched[3]["text"] == "화면자막 없는 폴백자막"
 
 
 def test_filter_radio_only_and_eval_loader_exclusion(tmp_path):
@@ -749,6 +767,55 @@ def test_sanitize_hallucinations_tags_watermarks_and_clean_build(tmp_path):
     assert not (out_dir / "clip_001.wav").exists()
     assert (out_dir / "clip_002.wav").exists()
     assert not (out_dir / "clip_003.wav").exists()
+
+
+def test_download_subtitles_retry_on_429_and_ko_priority(tmp_path):
+    """Verify 1.5~2.5s delay, HTTP 429 retry, ko/ko-KR/ko.* flags, and .ko preference over .ko-orig."""
+    sub_dir = tmp_path / "subs"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    sleep_calls = []
+    attempt_calls = []
+
+    def _fake_sub_run(cmd, capture_output=True, text=True, check=False):
+        attempt_calls.append(cmd)
+        assert "--write-subs" in cmd
+        assert "--write-auto-subs" in cmd
+        assert "--sub-langs" in cmd
+        lang_idx = cmd.index("--sub-langs") + 1
+        assert cmd[lang_idx] == "ko,ko-KR,ko.*"
+
+        if len(attempt_calls) == 1:
+            class _RateLimited:
+                returncode = 1
+                stderr = "ERROR: Unable to download video subtitles for 'ko': HTTP Error 429: Too Many Requests"
+            return _RateLimited()
+
+        # On retry, both ko-orig and ko arrive; primary .ko.vtt should be selected
+        (sub_dir / "subtitle.ko-orig.vtt").write_text("WEBVTT\n\n00:00:01.000 --> 00:00:05.000\n자동자막\n", encoding="utf-8")
+        (sub_dir / "subtitle.ko.vtt").write_text("WEBVTT\n\n00:00:01.000 --> 00:00:05.000\n수동자막 우선 선택\n", encoding="utf-8")
+
+        class _Ok:
+            returncode = 0
+            stderr = ""
+        return _Ok()
+
+    with patch("src.build_field_dataset.subprocess.run", side_effect=_fake_sub_run):
+        selected = _download_subtitles_for_url(
+            yt_dlp_cmd=["yt-dlp"],
+            url="https://www.youtube.com/shorts/TEST_429",
+            dest_dir=str(sub_dir),
+            sub_lang="ko",
+            request_delay_range=(1.5, 2.5),
+            retry_backoff_sec=4.0,
+            max_retries=1,
+            sleep_fn=lambda s: sleep_calls.append(s),
+        )
+
+    assert len(attempt_calls) == 2
+    assert len(sleep_calls) == 2
+    assert 1.5 <= sleep_calls[0] <= 2.5
+    assert sleep_calls[1] == pytest.approx(4.0)
+    assert selected is not None and selected.endswith("subtitle.ko.vtt")
 
 
 if __name__ == "__main__":
