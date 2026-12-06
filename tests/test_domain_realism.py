@@ -13,7 +13,16 @@ parent_dir = os.path.dirname(current_dir)
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
-from src.build_field_dataset import load_clips_csv, parse_timestamp_seconds
+from unittest.mock import patch
+
+from src.build_field_dataset import (
+    build_field_dataset,
+    extract_candidates_from_url,
+    load_clips_csv,
+    merge_subtitle_segments,
+    parse_subtitle_cues,
+    parse_timestamp_seconds,
+)
 from src.eval_robustness import load_custom_audio_manifest
 from src.analyze_domain_realism import run_domain_realism_analysis
 from src.preprocess import TacticalAudioDegrader
@@ -115,6 +124,104 @@ def test_analyze_domain_realism_with_two_dummy_wavs(tmp_path):
     assert 0.0 <= psd_sim["synthetic_vs_real"]["js_divergence"] <= 1.0
     # Synthetic narrowband+noise should be closer to tactical dummy WAVs than broadband clean WAVs
     assert psd_sim["synthetic_vs_real"]["cosine_similarity"] > psd_sim["clean_vs_real"]["cosine_similarity"]
+
+
+def test_parse_and_merge_korean_vtt_subtitles():
+    """Verify VTT inline tag stripping, rolling deduplication, and 3~10s segment merging."""
+    vtt = """WEBVTT
+Kind: captions
+Language: ko
+
+00:00:01.000 --> 00:00:02.800 align:start position:0%
+일소대<00:00:01.400><c> 현재</c><00:00:02.000><c> 위치</c>
+
+00:00:02.800 --> 00:00:02.810 align:start position:0%
+일소대 현재 위치
+보고 바랍니다
+
+00:00:02.810 --> 00:00:05.200 align:start position:0%
+일소대 현재 위치
+보고 바랍니다
+
+00:00:20.000 --> 00:00:21.000
+짧은 잡음
+"""
+    cues = parse_subtitle_cues(vtt)
+    segments = merge_subtitle_segments(cues, min_duration=3.0, max_duration=10.0)
+    assert len(segments) == 1
+    assert segments[0]["start"] == pytest.approx(1.0)
+    assert segments[0]["end"] == pytest.approx(5.2)
+    assert "일소대 현재 위치" in segments[0]["text"]
+    assert "보고 바랍니다" in segments[0]["text"]
+
+
+def test_extract_candidates_from_url_appends_to_csv(tmp_path):
+    """Verify extract_candidates_from_url writes 3~10s Korean subtitle segments into CSV."""
+    csv_path = tmp_path / "youtube_clips_template.csv"
+    csv_path.write_text(
+        "url,start,end,text\nhttps://www.youtube.com/watch?v=REPLACE_WITH_VIDEO_ID_1,00:00:12,00:00:20,예시\n",
+        encoding="utf-8",
+    )
+
+    sample_srt = (
+        "1\n00:00:10,000 --> 00:00:14,500\n무전 테스트 일소대 응답하라\n\n"
+        "2\n00:00:30,000 --> 00:00:35,000\n통신 상태 양호합니다\n"
+    )
+
+    def _fake_download(yt_dlp_cmd, url, dest_dir, sub_lang="ko", logger=None):
+        sub_file = os.path.join(dest_dir, "subtitle.ko.srt")
+        with open(sub_file, "w", encoding="utf-8") as f:
+            f.write(sample_srt)
+        return sub_file
+
+    with patch("src.build_field_dataset.check_dependencies", return_value=(["yt-dlp"], None)):
+        with patch("src.build_field_dataset._download_subtitles_for_url", side_effect=_fake_download):
+            added = extract_candidates_from_url(
+                url="https://www.youtube.com/watch?v=TEST123",
+                input_csv=str(csv_path),
+            )
+
+    assert len(added) == 2
+    saved = load_clips_csv(str(csv_path))
+    assert len(saved) == 2
+    assert saved[0]["text"] == "무전 테스트 일소대 응답하라"
+    assert saved[1]["start"] == "00:00:30"
+
+
+def test_auto_transcribe_fills_empty_text_in_csv_and_manifest(tmp_path):
+    """Verify --auto_transcribe populates empty 'text' rows in input CSV and field_manifest.csv."""
+    audio_dir = tmp_path / "field_audio"
+    audio_dir.mkdir()
+    sr = 16000
+    wav_data = np.zeros(sr, dtype=np.float32)
+    for idx in (1, 2):
+        sf.write(audio_dir / f"clip_{idx:03d}.wav", wav_data, sr, subtype="PCM_16")
+
+    input_csv = tmp_path / "clips.csv"
+    input_csv.write_text(
+        "url,start,end,text\n"
+        "https://www.youtube.com/watch?v=ABC,00:00:01,00:00:05,기존 정답 문장\n"
+        "https://www.youtube.com/watch?v=ABC,00:00:10,00:00:15,\n",
+        encoding="utf-8",
+    )
+    manifest_csv = tmp_path / "field_manifest.csv"
+
+    with patch("src.build_field_dataset.check_dependencies", return_value=(["yt-dlp"], "ffmpeg")):
+        manifest_rows = build_field_dataset(
+            input_csv=str(input_csv),
+            output_dir=str(audio_dir),
+            manifest_path=str(manifest_csv),
+            skip_existing=True,
+            auto_transcribe=True,
+            transcriber=lambda p: "인공지능 초안 전사 텍스트",
+        )
+
+    assert len(manifest_rows) == 2
+    assert manifest_rows[0]["text"] == "기존 정답 문장"
+    assert manifest_rows[1]["text"] == "인공지능 초안 전사 텍스트"
+
+    updated_input = load_clips_csv(str(input_csv))
+    assert updated_input[1]["text"] == "인공지능 초안 전사 텍스트"
 
 
 if __name__ == "__main__":
