@@ -344,6 +344,8 @@ def run_domain_realism_analysis(
     snr_max: float = 10.0,
     central_freq: float = 1400.0,
     q: float = 0.707,
+    noise_type: str = "white",
+    post_filter: bool = False,
     n_fft: int = 1024,
     n_mels: int = 80,
     seed: int = 42,
@@ -385,13 +387,16 @@ def run_domain_realism_analysis(
 
     # 3. Generate Synthetic Tactical Audio from Clean Audio
     logger.info(
-        f"Synthesizing tactical audio (Bandpass center={central_freq}Hz Q={q}, SNR={snr_min}~{snr_max}dB)..."
+        f"Synthesizing tactical audio (Bandpass center={central_freq}Hz Q={q}, "
+        f"SNR={snr_min}~{snr_max}dB, noise_type={noise_type}, post_filter={post_filter})..."
     )
     degrader = TacticalAudioDegrader(
         min_snr_db=snr_min,
         max_snr_db=snr_max,
         central_freq=central_freq,
         q=q,
+        noise_type=noise_type,
+        post_filter=post_filter,
     )
     synth_waves = [
         np.asarray(degrader.degrade_audio(wav, sample_rate), dtype=np.float32)
@@ -467,6 +472,8 @@ def run_domain_realism_analysis(
                 "max_snr_db": snr_max,
                 "central_freq": central_freq,
                 "q": q,
+                "noise_type": noise_type,
+                "post_filter": post_filter,
             },
             "n_fft": n_fft,
             "n_mels": n_mels,
@@ -541,6 +548,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--snr_max", type=float, default=None)
     parser.add_argument("--central_freq", type=float, default=None)
     parser.add_argument("--q", type=float, default=None)
+    parser.add_argument(
+        "--noise_type",
+        type=str,
+        default=None,
+        choices=["white", "pink", "mixed"],
+        help="Synthetic noise spectrum type (white, pink, or mixed)",
+    )
+    parser.add_argument(
+        "--post_filter",
+        dest="post_filter",
+        action="store_true",
+        default=None,
+        help="Re-apply bandpass filter after noise mixing to attenuate >3kHz energy",
+    )
+    parser.add_argument(
+        "--no_post_filter",
+        dest="post_filter",
+        action="store_false",
+        help="Disable post-noise bandpass filtering",
+    )
     parser.add_argument("--n_fft", type=int, default=1024)
     parser.add_argument("--n_mels", type=int, default=80)
     parser.add_argument("--seed", type=int, default=42)
@@ -568,6 +595,8 @@ def main() -> None:
     snr_max = args.snr_max if args.snr_max is not None else deg_cfg.get("max_snr_db", 10.0)
     central_freq = args.central_freq if args.central_freq is not None else deg_cfg.get("central_freq", 1400.0)
     q = args.q if args.q is not None else deg_cfg.get("q", 0.707)
+    noise_type = args.noise_type if args.noise_type is not None else deg_cfg.get("noise_type", "white")
+    post_filter = args.post_filter if args.post_filter is not None else bool(deg_cfg.get("post_filter", False))
 
     run_domain_realism_analysis(
         field_manifest=args.field_manifest,
@@ -580,6 +609,8 @@ def main() -> None:
         snr_max=snr_max,
         central_freq=central_freq,
         q=q,
+        noise_type=noise_type,
+        post_filter=post_filter,
         n_fft=args.n_fft,
         n_mels=args.n_mels,
         seed=args.seed,

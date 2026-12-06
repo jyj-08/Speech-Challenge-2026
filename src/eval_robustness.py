@@ -27,6 +27,7 @@ parent_dir = os.path.dirname(current_dir)
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
+from src.eval_metrics import compute_dynamic_max_new_tokens
 from src.utils import load_yaml_config, set_seed, setup_logger
 
 
@@ -50,6 +51,8 @@ def _apply_fixed_snr_degradation(
     central_freq: float = 1400.0,
     q: float = 0.707,
     apply_bandpass: bool = True,
+    noise_type: str = "white",
+    post_filter: bool = False,
     seed: int = 42,
 ) -> List[Dict[str, Any]]:
     """Build deterministic degraded sample list for a single SNR condition."""
@@ -73,6 +76,8 @@ def _apply_fixed_snr_degradation(
         max_snr_db=snr_db,
         central_freq=central_freq,
         q=q,
+        noise_type=noise_type,
+        post_filter=post_filter,
     )
 
     for i in range(len(dataset)):
@@ -83,7 +88,7 @@ def _apply_fixed_snr_degradation(
         if apply_bandpass:
             degraded = degrader.degrade_audio(audio_np, sr)
         else:
-            degraded = degrader.pipeline(samples=audio_np, sample_rate=sr)
+            degraded = degrader.mix_noise(audio_np, sr)
 
         samples.append({
             "audio": {"array": degraded, "sampling_rate": sr, "path": path},
@@ -251,11 +256,16 @@ def run_snr_curve_evaluation(
     apply_bandpass: bool,
     seed: int,
     logger: Any,
+    noise_type: str = "white",
+    post_filter: bool = False,
     model_family: Optional[str] = None,
     use_4bit: bool = False,
     bnb_4bit_quant_type: str = "nf4",
     bnb_4bit_compute_dtype: str = "auto",
     max_new_tokens: int = 256,
+    repetition_penalty: float = 1.2,
+    no_repeat_ngram_size: int = 3,
+    tokens_per_second_cap: float = 8.0,
 ) -> Dict[str, Any]:
     """Evaluate Baseline and LoRA models across progressive SNR degradation steps."""
     from src.data_loader import load_speech_dataset
@@ -280,6 +290,8 @@ def run_snr_curve_evaluation(
             central_freq=central_freq,
             q=q,
             apply_bandpass=apply_bandpass,
+            noise_type=noise_type,
+            post_filter=post_filter,
             seed=seed + idx,
         )
 
@@ -312,6 +324,9 @@ def run_snr_curve_evaluation(
             task=task,
             model_family=model_family,
             max_new_tokens=max_new_tokens,
+            repetition_penalty=repetition_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            tokens_per_second_cap=tokens_per_second_cap,
             desc=f"Baseline [{label}]",
             logger=logger,
         )
@@ -344,6 +359,9 @@ def run_snr_curve_evaluation(
                 task=task,
                 model_family=model_family,
                 max_new_tokens=max_new_tokens,
+                repetition_penalty=repetition_penalty,
+                no_repeat_ngram_size=no_repeat_ngram_size,
+                tokens_per_second_cap=tokens_per_second_cap,
                 desc=f"LoRA [{label}]",
                 logger=logger,
             )
@@ -382,6 +400,9 @@ def run_custom_audio_evaluation(
     bnb_4bit_quant_type: str = "nf4",
     bnb_4bit_compute_dtype: str = "auto",
     max_new_tokens: int = 256,
+    repetition_penalty: float = 1.2,
+    no_repeat_ngram_size: int = 3,
+    tokens_per_second_cap: float = 8.0,
 ) -> Dict[str, Any]:
     """Evaluate Baseline and LoRA models on real-world custom .wav recordings."""
     from src.eval_metrics import load_model_for_eval, run_evaluation
@@ -414,6 +435,9 @@ def run_custom_audio_evaluation(
         task=task,
         model_family=model_family,
         max_new_tokens=max_new_tokens,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+        tokens_per_second_cap=tokens_per_second_cap,
         desc="Baseline [Custom WAV]",
         logger=logger,
     )
@@ -443,6 +467,9 @@ def run_custom_audio_evaluation(
             task=task,
             model_family=model_family,
             max_new_tokens=max_new_tokens,
+            repetition_penalty=repetition_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            tokens_per_second_cap=tokens_per_second_cap,
             desc="LoRA [Custom WAV]",
             logger=logger,
         )
@@ -527,6 +554,24 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducible noise synthesis")
     parser.add_argument(
+        "--repetition_penalty",
+        type=float,
+        default=None,
+        help="Decoder repetition penalty to suppress hallucination loops (default: 1.2)",
+    )
+    parser.add_argument(
+        "--no_repeat_ngram_size",
+        type=int,
+        default=None,
+        help="Prevent repeating n-grams of this size during decoding (default: 3)",
+    )
+    parser.add_argument(
+        "--tokens_per_second_cap",
+        type=float,
+        default=None,
+        help="Dynamic max_new_tokens cap per second of audio (default: 8.0)",
+    )
+    parser.add_argument(
         "--output_file",
         type=str,
         default="checkpoints/robustness_eval.json",
@@ -551,6 +596,21 @@ def main() -> None:
     bnb_quant_type = model_cfg.get("bnb_4bit_quant_type", "nf4")
     bnb_compute_dtype = model_cfg.get("bnb_4bit_compute_dtype", "auto")
     max_new_tokens = eval_cfg.get("max_new_tokens", 256)
+    repetition_penalty = (
+        args.repetition_penalty
+        if args.repetition_penalty is not None
+        else float(eval_cfg.get("repetition_penalty", 1.2))
+    )
+    no_repeat_ngram_size = (
+        args.no_repeat_ngram_size
+        if args.no_repeat_ngram_size is not None
+        else int(eval_cfg.get("no_repeat_ngram_size", 3))
+    )
+    tokens_per_second_cap = (
+        args.tokens_per_second_cap
+        if args.tokens_per_second_cap is not None
+        else float(eval_cfg.get("tokens_per_second_cap", 8.0))
+    )
 
     checkpoint_dir = args.checkpoint_dir
     if checkpoint_dir is None and args.config:
@@ -582,6 +642,9 @@ def main() -> None:
             bnb_4bit_quant_type=bnb_quant_type,
             bnb_4bit_compute_dtype=bnb_compute_dtype,
             max_new_tokens=max_new_tokens,
+            repetition_penalty=repetition_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            tokens_per_second_cap=tokens_per_second_cap,
         )
     else:
         dataset_name = args.dataset_name or dataset_cfg.get("name", "openslr/librispeech_asr")
@@ -603,6 +666,8 @@ def main() -> None:
             central_freq=deg_cfg.get("central_freq", 1400.0),
             q=deg_cfg.get("q", 0.707),
             apply_bandpass=not args.no_bandpass,
+            noise_type=deg_cfg.get("noise_type", "white"),
+            post_filter=bool(deg_cfg.get("post_filter", False)),
             seed=args.seed,
             logger=logger,
             model_family=model_family,
@@ -610,6 +675,9 @@ def main() -> None:
             bnb_4bit_quant_type=bnb_quant_type,
             bnb_4bit_compute_dtype=bnb_compute_dtype,
             max_new_tokens=max_new_tokens,
+            repetition_penalty=repetition_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            tokens_per_second_cap=tokens_per_second_cap,
         )
 
     if args.output_file:

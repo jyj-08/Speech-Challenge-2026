@@ -162,13 +162,33 @@ def extract_audio_array_and_sr(
     return decoded_array, decoded_sr, str(audio_path)
 
 
+def generate_pink_noise(num_samples: int) -> np.ndarray:
+    """Generate 1/f pink noise normalized to unit standard deviation."""
+    if num_samples <= 0:
+        return np.zeros(0, dtype=np.float32)
+    white = np.random.randn(num_samples).astype(np.float64)
+    spectrum = np.fft.rfft(white)
+    freqs = np.fft.rfftfreq(num_samples, d=1.0)
+    scale = np.zeros_like(freqs)
+    nonzero = freqs > 0
+    scale[nonzero] = 1.0 / np.sqrt(freqs[nonzero])
+    pink = np.fft.irfft(spectrum * scale, n=num_samples)
+    std = float(np.std(pink))
+    if std > 1e-8:
+        pink = pink / std
+    return pink.astype(np.float32)
+
+
 class TacticalAudioDegrader:
     """Simulates extreme tactical battlefield communication audio degradation.
 
     Applies:
     1. Bandpass biquad filter (narrowband radio simulation, e.g., 300Hz ~ 2500Hz).
-    2. Additive Gaussian SNR noise via audiomentations.
+    2. Additive SNR noise ('white' AWGN, 'pink' 1/f noise, or 'mixed').
+    3. Optional post-noise bandpass filtering to attenuate >3kHz energy (roll-off).
     """
+
+    VALID_NOISE_TYPES = ("white", "pink", "mixed")
 
     def __init__(
         self,
@@ -176,25 +196,75 @@ class TacticalAudioDegrader:
         max_snr_db: float = 0.0,
         central_freq: float = 1400.0,
         q: float = 0.707,
+        noise_type: str = "white",
+        post_filter: bool = False,
     ):
-        self.central_freq = central_freq
-        self.q = q
+        normalized_noise = str(noise_type or "white").strip().lower()
+        if normalized_noise not in self.VALID_NOISE_TYPES:
+            raise ValueError(
+                f"Unsupported noise_type '{noise_type}'. Choose from {self.VALID_NOISE_TYPES}."
+            )
+        self.min_snr_db = float(min_snr_db)
+        self.max_snr_db = float(max_snr_db)
+        self.central_freq = float(central_freq)
+        self.q = float(q)
+        self.noise_type = normalized_noise
+        self.post_filter = bool(post_filter)
         self.pipeline = Compose([
             AddGaussianSNR(min_snr_db=min_snr_db, max_snr_db=max_snr_db, p=1.0)
         ])
 
+    def _apply_bandpass(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Apply 2nd-order narrowband biquad filter to 1D numpy waveform."""
+        tensor_audio = torch.tensor(samples, dtype=torch.float32).unsqueeze(0)
+        filtered = torchaudio.functional.bandpass_biquad(
+            tensor_audio,
+            sample_rate=sample_rate,
+            central_freq=self.central_freq,
+            Q=self.q,
+        )
+        return filtered.squeeze(0).cpu().numpy().astype(np.float32)
+
+    def mix_noise(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Mix configured noise ('white', 'pink', or 'mixed') at target SNR dB."""
+        audio_np = np.asarray(samples, dtype=np.float32)
+        if self.noise_type == "white":
+            return np.asarray(
+                self.pipeline(samples=audio_np, sample_rate=sample_rate), dtype=np.float32
+            )
+
+        sig_rms = float(np.sqrt(np.mean(audio_np ** 2)))
+        if sig_rms <= 1e-8 or len(audio_np) == 0:
+            return audio_np
+
+        if self.max_snr_db > self.min_snr_db:
+            snr_db = float(np.random.uniform(self.min_snr_db, self.max_snr_db))
+        else:
+            snr_db = float(self.min_snr_db)
+
+        if self.noise_type == "pink":
+            unit_noise = generate_pink_noise(len(audio_np))
+        else:  # "mixed": 1/f low-freq rumble + broadband static hiss
+            pink = generate_pink_noise(len(audio_np))
+            white = np.random.randn(len(audio_np)).astype(np.float32)
+            unit_noise = 0.7 * pink + 0.3 * white
+            std = float(np.std(unit_noise))
+            if std > 1e-8:
+                unit_noise = unit_noise / std
+
+        target_noise_rms = sig_rms / (10.0 ** (snr_db / 20.0))
+        scaled_noise = unit_noise * (target_noise_rms / (float(np.sqrt(np.mean(unit_noise ** 2))) + 1e-8))
+        return (audio_np + scaled_noise).astype(np.float32)
+
     def degrade_audio(self, audio_array: np.ndarray, sample_rate: int) -> np.ndarray:
         """Apply tactical degradation to a single audio numpy array."""
-        # Step 1: Bandpass biquad filtering for narrowband radio simulation
-        tensor_audio = torch.tensor(audio_array).unsqueeze(0).to(torch.float32)
-        narrowband_audio = torchaudio.functional.bandpass_biquad(
-            tensor_audio, sample_rate=sample_rate, central_freq=self.central_freq, Q=self.q
+        narrowband_np = self._apply_bandpass(
+            np.asarray(audio_array, dtype=np.float32), sample_rate=sample_rate
         )
-
-        # Step 2: Gaussian noise mixup
-        narrowband_np = narrowband_audio.squeeze().cpu().numpy()
-        noisy_audio = self.pipeline(samples=narrowband_np, sample_rate=sample_rate)
-        return noisy_audio
+        noisy_audio = self.mix_noise(narrowband_np, sample_rate=sample_rate)
+        if self.post_filter:
+            noisy_audio = self._apply_bandpass(noisy_audio, sample_rate=sample_rate)
+        return np.asarray(noisy_audio, dtype=np.float32)
 
     def __call__(self, batch: Dict[str, Any]) -> Dict[str, Any]:
         """Apply degradation to a single batch dict from a Hugging Face Dataset.

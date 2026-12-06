@@ -105,6 +105,38 @@ def _move_inputs_to_model_device(model: Any, inputs: Dict[str, Any], fallback_de
     return moved
 
 
+def compute_dynamic_max_new_tokens(
+    audio_array: Any,
+    sample_rate: int,
+    max_new_tokens: int = 256,
+    tokens_per_second: float = 8.0,
+    min_tokens: int = 16,
+) -> int:
+    """Cap max_new_tokens proportionally to audio duration (~8 tokens/sec)."""
+    if sample_rate is None or sample_rate <= 0 or audio_array is None:
+        return int(max_new_tokens)
+    try:
+        duration_sec = len(audio_array) / float(sample_rate)
+    except TypeError:
+        return int(max_new_tokens)
+    dynamic_cap = max(int(min_tokens), int(duration_sec * float(tokens_per_second)))
+    return min(int(max_new_tokens), dynamic_cap)
+
+
+def _build_generation_guard_kwargs(
+    max_new_tokens: int,
+    repetition_penalty: Optional[float] = 1.2,
+    no_repeat_ngram_size: Optional[int] = 3,
+) -> Dict[str, Any]:
+    """Build decoder generation kwargs with repetition-loop prevention guards."""
+    kwargs: Dict[str, Any] = {"max_new_tokens": int(max_new_tokens)}
+    if repetition_penalty is not None and float(repetition_penalty) > 1.0:
+        kwargs["repetition_penalty"] = float(repetition_penalty)
+    if no_repeat_ngram_size is not None and int(no_repeat_ngram_size) > 0:
+        kwargs["no_repeat_ngram_size"] = int(no_repeat_ngram_size)
+    return kwargs
+
+
 def _generate_transcription(
     model: Any,
     processor: Any,
@@ -115,6 +147,9 @@ def _generate_transcription(
     task: str = "transcribe",
     model_family: Optional[str] = None,
     max_new_tokens: int = 256,
+    repetition_penalty: float = 1.2,
+    no_repeat_ngram_size: int = 3,
+    tokens_per_second_cap: float = 8.0,
 ) -> str:
     """Run Whisper or Qwen3-ASR generation on a single audio array and return decoded text."""
     import contextlib
@@ -126,6 +161,18 @@ def _generate_transcription(
     is_qwen3 = is_qwen3_asr_family(model_family) or getattr(
         getattr(model, "config", None), "model_type", ""
     ) == "qwen3_asr"
+
+    effective_max_new_tokens = compute_dynamic_max_new_tokens(
+        audio_array=audio_array,
+        sample_rate=sample_rate,
+        max_new_tokens=max_new_tokens,
+        tokens_per_second=tokens_per_second_cap,
+    )
+    guard_kwargs = _build_generation_guard_kwargs(
+        max_new_tokens=effective_max_new_tokens,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+    )
 
     if is_qwen3:
         canonical_lang = canonicalize_language_name(language)
@@ -147,7 +194,10 @@ def _generate_transcription(
 
         prompt_len = inputs["input_ids"].shape[1]
         with torch.no_grad(), autocast_ctx:
-            predicted_ids = model.generate(**inputs, max_new_tokens=max_new_tokens)
+            try:
+                predicted_ids = model.generate(**inputs, **guard_kwargs)
+            except TypeError:
+                predicted_ids = model.generate(**inputs, max_new_tokens=effective_max_new_tokens)
 
         gen_ids = predicted_ids[:, prompt_len:]
         raw_decoded = processor.tokenizer.batch_decode(gen_ids, skip_special_tokens=True)[0]
@@ -156,7 +206,7 @@ def _generate_transcription(
     inputs = processor(audio_array, sampling_rate=sample_rate, return_tensors="pt")
     input_features = inputs.input_features.to(device)
 
-    generate_kwargs: Dict[str, Any] = {}
+    generate_kwargs: Dict[str, Any] = dict(guard_kwargs)
     if language:
         generate_kwargs["language"] = language.strip().lower()
         generate_kwargs["task"] = task
@@ -165,7 +215,10 @@ def _generate_transcription(
         try:
             predicted_ids = model.generate(input_features, **generate_kwargs)
         except TypeError:
-            predicted_ids = model.generate(input_features)
+            try:
+                predicted_ids = model.generate(input_features, **guard_kwargs)
+            except TypeError:
+                predicted_ids = model.generate(input_features)
 
     transcription = processor.batch_decode(predicted_ids, skip_special_tokens=True)[0]
     return transcription
@@ -181,6 +234,9 @@ def run_evaluation(
     task: str = "transcribe",
     model_family: Optional[str] = None,
     max_new_tokens: int = 256,
+    repetition_penalty: float = 1.2,
+    no_repeat_ngram_size: int = 3,
+    tokens_per_second_cap: float = 8.0,
     desc: str = "Evaluating",
     logger: Optional[Any] = None,
 ) -> Tuple[Dict[str, float], List[Dict[str, Any]]]:
@@ -237,6 +293,9 @@ def run_evaluation(
             task=task,
             model_family=model_family,
             max_new_tokens=max_new_tokens,
+            repetition_penalty=repetition_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            tokens_per_second_cap=tokens_per_second_cap,
         )
         pred_clean = normalize_transcript(transcription, language=language)
         ref_clean = normalize_transcript(ground_truth, language=language)
@@ -408,6 +467,9 @@ def main() -> None:
     task = args.task or model_cfg.get("task", "transcribe")
     sampling_rate = dataset_cfg.get("sampling_rate", 16000)
     max_new_tokens = eval_cfg.get("max_new_tokens", 256)
+    repetition_penalty = float(eval_cfg.get("repetition_penalty", 1.2))
+    no_repeat_ngram_size = int(eval_cfg.get("no_repeat_ngram_size", 3))
+    tokens_per_second_cap = float(eval_cfg.get("tokens_per_second_cap", 8.0))
 
     logger = setup_logger("eval_cli")
     logger.info("Initializing evaluation pipeline...")
@@ -428,6 +490,8 @@ def main() -> None:
             max_snr_db=deg_cfg.get("max_snr_db", 0.0),
             central_freq=deg_cfg.get("central_freq", 1400.0),
             q=deg_cfg.get("q", 0.707),
+            noise_type=deg_cfg.get("noise_type", "white"),
+            post_filter=bool(deg_cfg.get("post_filter", False)),
         )
         dataset = degrader.transform_dataset(dataset)
 
@@ -453,6 +517,9 @@ def main() -> None:
         task=task,
         model_family=model_family,
         max_new_tokens=max_new_tokens,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+        tokens_per_second_cap=tokens_per_second_cap,
         logger=logger,
     )
 

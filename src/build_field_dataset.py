@@ -37,7 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
@@ -177,6 +177,97 @@ def expand_playlist_urls(
     return expanded
 
 
+def detect_bgm_presence(
+    audio_source: Union[str, np.ndarray],
+    sample_rate: int = 16000,
+) -> Tuple[bool, Dict[str, float]]:
+    """Detect whether audio contains genuine background music via HPSS harmonic/percussive & tonal analysis.
+
+    Returns (has_bgm, metrics_dict). Pure tank/radio intercom audio without music returns False so
+    Demucs phase distortion (musical noise) is avoided on clean narrowband speech or engine rumble.
+    """
+    from scipy import ndimage, signal
+
+    if isinstance(audio_source, str):
+        wav, sr = sf.read(audio_source, dtype="float32")
+    else:
+        wav, sr = np.asarray(audio_source, dtype=np.float32), int(sample_rate)
+
+    if wav.ndim > 1:
+        wav = np.mean(wav, axis=1)
+    wav = np.asarray(wav, dtype=np.float32)
+
+    if sr <= 0 or len(wav) < int(0.5 * sr) or float(np.sqrt(np.mean(wav ** 2))) < 1e-5:
+        return False, {
+            "harmonic_ratio": 0.0,
+            "percussive_ratio": 0.0,
+            "tonalness": 0.0,
+            "harmonic_continuity": 0.0,
+            "accompaniment_harmonic_ratio": 0.0,
+            "accompaniment_tonalness": 0.0,
+        }
+
+    nperseg = min(1024, len(wav))
+    noverlap = int(nperseg * 0.75)
+    freqs, _, zxx = signal.stft(wav, fs=sr, nperseg=nperseg, noverlap=noverlap)
+    spec_power = np.abs(zxx) ** 2
+
+    band_mask = (freqs >= 60.0) & (freqs <= 6000.0)
+    if not np.any(band_mask):
+        return False, {
+            "harmonic_ratio": 0.0,
+            "percussive_ratio": 0.0,
+            "tonalness": 0.0,
+            "harmonic_continuity": 0.0,
+            "accompaniment_harmonic_ratio": 0.0,
+            "accompaniment_tonalness": 0.0,
+        }
+
+    sb = spec_power[band_mask]
+    fb = freqs[band_mask]
+    h_spec = ndimage.median_filter(sb, size=(1, 21))
+    p_spec = ndimage.median_filter(sb, size=(17, 1))
+
+    hp_total = float(np.sum(h_spec + p_spec) + 1e-12)
+    harmonic_ratio = float(np.sum(h_spec) / hp_total)
+    percussive_ratio = float(np.sum(p_spec) / hp_total)
+
+    core_mask = (fb >= 60.0) & (fb <= 2500.0)
+    h_core = np.mean(h_spec[core_mask], axis=1) + 1e-12 if np.any(core_mask) else np.mean(h_spec, axis=1) + 1e-12
+    tonalness = 1.0 - float(np.exp(np.mean(np.log(h_core))) / np.mean(h_core))
+
+    h_frames = np.sum(h_spec, axis=0)
+    q90 = float(np.percentile(h_frames, 90) + 1e-12)
+    harmonic_continuity = float(np.mean(h_frames > 0.15 * q90))
+
+    accomp_mask = ((fb >= 60.0) & (fb <= 280.0)) | ((fb >= 2500.0) & (fb <= 6000.0))
+    if np.any(accomp_mask):
+        accompaniment_harmonic_ratio = float(np.sum(h_spec[accomp_mask]) / (np.sum(h_spec) + 1e-12))
+        h_acc = np.mean(h_spec[accomp_mask], axis=1) + 1e-12
+        accompaniment_tonalness = 1.0 - float(np.exp(np.mean(np.log(h_acc))) / np.mean(h_acc))
+    else:
+        accompaniment_harmonic_ratio = 0.0
+        accompaniment_tonalness = 0.0
+
+    has_bgm = bool(
+        harmonic_ratio >= 0.55
+        and harmonic_continuity >= 0.60
+        and tonalness >= 0.55
+        and (
+            (accompaniment_harmonic_ratio >= 0.12 and accompaniment_tonalness >= 0.55)
+            or (percussive_ratio >= 0.15 and harmonic_continuity >= 0.75)
+        )
+    )
+    return has_bgm, {
+        "harmonic_ratio": harmonic_ratio,
+        "percussive_ratio": percussive_ratio,
+        "tonalness": tonalness,
+        "harmonic_continuity": harmonic_continuity,
+        "accompaniment_harmonic_ratio": accompaniment_harmonic_ratio,
+        "accompaniment_tonalness": accompaniment_tonalness,
+    }
+
+
 def separate_vocals_with_demucs(
     input_wav: str,
     output_wav: str,
@@ -185,14 +276,32 @@ def separate_vocals_with_demucs(
     sample_rate: int = 16000,
     ffmpeg_bin: Optional[str] = None,
     logger: Optional[Any] = None,
+    selective_bgm_guard: bool = False,
 ) -> Tuple[str, bool]:
     """Isolate vocals stem via Demucs (--two-stems=vocals) and convert to 16kHz Mono PCM16.
 
+    When `selective_bgm_guard=True`, inspects harmonic/percussive spectral structure first and
+    skips Demucs when no background music is detected to preserve original narrowband speech/engine audio.
     Falls back to `input_wav` with a clear installation warning if `demucs` is missing.
     Returns (resulting_wav_path, used_demucs).
     """
     log_warn = logger.warning if logger else print
     log_info = logger.info if logger else print
+
+    if selective_bgm_guard:
+        has_bgm, bgm_stats = detect_bgm_presence(input_wav, sample_rate=sample_rate)
+        if not has_bgm:
+            log_info(
+                "[Demucs Guard] BGM 미감지 "
+                f"(H={bgm_stats['harmonic_ratio']:.2f}, P={bgm_stats['percussive_ratio']:.2f}, "
+                f"tonal={bgm_stats['tonalness']:.2f}) -> 위상 왜곡 방지를 위해 Demucs를 건너뛰고 원본 파형을 보존합니다."
+            )
+            return input_wav, False
+        log_info(
+            "[Demucs Guard] BGM 감지됨 "
+            f"(H={bgm_stats['harmonic_ratio']:.2f}, P={bgm_stats['percussive_ratio']:.2f}, "
+            f"tonal={bgm_stats['tonalness']:.2f}) -> Demucs 보컬 분리를 실행합니다."
+        )
 
     demucs_cmd = resolve_demucs_cmd()
     if demucs_cmd is None:
@@ -2342,6 +2451,7 @@ def build_from_urls(
                     sample_rate=sr,
                     ffmpeg_bin=ffmpeg_bin,
                     logger=logger,
+                    selective_bgm_guard=True,
                 )
                 if used_demucs:
                     wav_array, sr = sf.read(clean_path, dtype="float32")
@@ -2638,6 +2748,7 @@ def build_field_dataset(
                         sample_rate=sample_rate,
                         ffmpeg_bin=ffmpeg_bin,
                         logger=logger,
+                        selective_bgm_guard=True,
                     )
                     if used_demucs:
                         shutil.copy2(clean_path, out_wav_path)

@@ -22,6 +22,7 @@ from src.build_field_dataset import (
     classify_radio_clip,
     clean_field_transcript,
     crop_subtitle_region,
+    detect_bgm_presence,
     detect_speech_segments,
     enrich_manifest_with_ocr,
     expand_playlist_urls,
@@ -816,6 +817,103 @@ def test_download_subtitles_retry_on_429_and_ko_priority(tmp_path):
     assert 1.5 <= sleep_calls[0] <= 2.5
     assert sleep_calls[1] == pytest.approx(4.0)
     assert selected is not None and selected.endswith("subtitle.ko.vtt")
+
+
+def test_selective_demucs_guard_skips_pure_radio_and_runs_for_bgm(tmp_path):
+    """Verify Demucs runs only when BGM harmonics/percussion are detected, preserving pure radio WAVs."""
+    import torch
+    import torchaudio
+
+    sr = 16000
+    t = np.linspace(0, 3.0, sr * 3, endpoint=False)
+    rng = np.random.default_rng(42)
+
+    # Pure tank engine + narrowband tactical voice bursts (no BGM)
+    white = rng.standard_normal(len(t)).astype(np.float32)
+    freqs = np.fft.rfftfreq(len(t), 1.0)
+    scale = np.where(freqs > 0, 1.0 / np.sqrt(np.maximum(freqs, 1e-6)), 0.0)
+    pink = np.fft.irfft(np.fft.rfft(white) * scale, n=len(t)).astype(np.float32)
+    pink = pink / (np.std(pink) + 1e-8) * 0.12
+
+    voice = np.zeros_like(pink)
+    for start_sec in (0.3, 1.6):
+        i0, i1 = int(start_sec * sr), int((start_sec + 0.7) * sr)
+        tt = t[i0:i1]
+        voice[i0:i1] = (
+            0.25 * np.sin(2 * np.pi * 500 * tt)
+            + 0.15 * np.sin(2 * np.pi * 1000 * tt)
+            + 0.10 * np.sin(2 * np.pi * 1500 * tt)
+        )
+    voice_bp = (
+        torchaudio.functional.bandpass_biquad(
+            torch.tensor(voice).unsqueeze(0), sr, 1400.0, 0.707
+        )
+        .squeeze(0)
+        .numpy()
+    )
+    pure_radio = (voice_bp + pink * 0.6).astype(np.float32)
+
+    # Audio with harmonic chords + drum beat BGM
+    bgm = (
+        0.14 * np.sin(2 * np.pi * 130.8 * t)
+        + 0.12 * np.sin(2 * np.pi * 261.6 * t)
+        + 0.10 * np.sin(2 * np.pi * 329.6 * t)
+        + 0.10 * np.sin(2 * np.pi * 392.0 * t)
+        + 0.06 * np.sin(2 * np.pi * 3136 * t)
+    )
+    for beat in np.arange(0.0, 3.0, 0.5):
+        idx = int(beat * sr)
+        bgm[idx : idx + 400] += 0.30 * rng.standard_normal(400) * np.exp(-np.arange(400) / 80.0)
+    radio_with_bgm = (pure_radio + bgm).astype(np.float32)
+
+    has_bgm_pure, _ = detect_bgm_presence(pure_radio, sample_rate=sr)
+    has_bgm_music, _ = detect_bgm_presence(radio_with_bgm, sample_rate=sr)
+    assert has_bgm_pure is False
+    assert has_bgm_music is True
+
+    pure_wav = tmp_path / "pure_radio.wav"
+    bgm_wav = tmp_path / "with_bgm.wav"
+    out_pure = tmp_path / "out_pure.wav"
+    out_bgm = tmp_path / "out_bgm.wav"
+    sf.write(pure_wav, pure_radio, sr, subtype="PCM_16")
+    sf.write(bgm_wav, radio_with_bgm, sr, subtype="PCM_16")
+
+    demucs_calls = []
+
+    def _fake_demucs(cmd, capture_output=True, text=True, check=False):
+        demucs_calls.append(cmd)
+        out_dir = cmd[cmd.index("-o") + 1]
+        vocals_dir = os.path.join(out_dir, "htdemucs", "with_bgm")
+        os.makedirs(vocals_dir, exist_ok=True)
+        sf.write(os.path.join(vocals_dir, "vocals.wav"), pure_radio, sr, subtype="PCM_16")
+
+        class _Ok:
+            returncode = 0
+            stderr = ""
+        return _Ok()
+
+    with patch("src.build_field_dataset.resolve_demucs_cmd", return_value=["demucs"]):
+        with patch("src.build_field_dataset.subprocess.run", side_effect=_fake_demucs):
+            res_pure, used_pure = separate_vocals_with_demucs(
+                input_wav=str(pure_wav),
+                output_wav=str(out_pure),
+                work_dir=str(tmp_path / "work_pure"),
+                sample_rate=sr,
+                selective_bgm_guard=True,
+            )
+            res_bgm, used_bgm = separate_vocals_with_demucs(
+                input_wav=str(bgm_wav),
+                output_wav=str(out_bgm),
+                work_dir=str(tmp_path / "work_bgm"),
+                sample_rate=sr,
+                selective_bgm_guard=True,
+            )
+
+    assert used_pure is False
+    assert res_pure == str(pure_wav)
+    assert used_bgm is True
+    assert res_bgm == str(out_bgm)
+    assert len(demucs_calls) == 1
 
 
 if __name__ == "__main__":

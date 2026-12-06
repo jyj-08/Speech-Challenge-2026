@@ -11,7 +11,7 @@ parent_dir = os.path.dirname(current_dir)
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
-from src.preprocess import TacticalAudioDegrader
+from src.preprocess import TacticalAudioDegrader, generate_pink_noise
 
 
 class MockAudioDecoder:
@@ -128,6 +128,62 @@ def test_degrader_various_audio_lengths(duration_sec):
     result = degrader.degrade_audio(dummy_audio, sample_rate=sr)
     assert len(result) == n_samples
     assert result.ndim == 1
+
+
+def _spectral_centroid_hz(wave: np.ndarray, sr: int = 16000) -> float:
+    freqs = np.fft.rfftfreq(len(wave), d=1.0 / sr)
+    power = np.abs(np.fft.rfft(wave)) ** 2
+    return float(np.sum(freqs * power) / (np.sum(power) + 1e-12))
+
+
+def test_pink_noise_and_post_filter_lower_spectral_centroid():
+    """Verify Pink Noise (1/f) + post_filter lowers >3kHz energy and Spectral Centroid vs AWGN."""
+    np.random.seed(42)
+    sr = 16000
+    t = np.linspace(0, 3.0, sr * 3, endpoint=False)
+    voice_like = (
+        0.35 * np.sin(2 * np.pi * 500 * t)
+        + 0.25 * np.sin(2 * np.pi * 1000 * t)
+        + 0.15 * np.sin(2 * np.pi * 1500 * t)
+    ).astype(np.float32)
+
+    pink = generate_pink_noise(len(voice_like))
+    assert pink.shape == voice_like.shape
+    assert np.std(pink) == pytest.approx(1.0, rel=0.05)
+    assert not np.isnan(pink).any()
+
+    # Check 1/f spectral decay: low band (100-500Hz) power > high band (3000-7500Hz) power
+    freqs = np.fft.rfftfreq(len(pink), d=1.0 / sr)
+    pink_psd = np.abs(np.fft.rfft(pink)) ** 2
+    low_band_pwr = np.mean(pink_psd[(freqs >= 100) & (freqs <= 500)])
+    high_band_pwr = np.mean(pink_psd[(freqs >= 3000) & (freqs <= 7500)])
+    assert low_band_pwr > high_band_pwr * 5.0
+
+    white_degrader = TacticalAudioDegrader(
+        min_snr_db=0.0, max_snr_db=0.0, noise_type="white", post_filter=False
+    )
+    pink_post_degrader = TacticalAudioDegrader(
+        min_snr_db=0.0, max_snr_db=0.0, noise_type="pink", post_filter=True
+    )
+    mixed_post_degrader = TacticalAudioDegrader(
+        min_snr_db=0.0, max_snr_db=0.0, noise_type="mixed", post_filter=True
+    )
+
+    white_out = white_degrader.degrade_audio(voice_like, sr)
+    pink_out = pink_post_degrader.degrade_audio(voice_like, sr)
+    mixed_out = mixed_post_degrader.degrade_audio(voice_like, sr)
+
+    assert white_out.shape == pink_out.shape == mixed_out.shape == voice_like.shape
+    assert not np.isnan(pink_out).any() and not np.isnan(mixed_out).any()
+
+    centroid_white = _spectral_centroid_hz(white_out, sr)
+    centroid_pink_post = _spectral_centroid_hz(pink_out, sr)
+    centroid_mixed_post = _spectral_centroid_hz(mixed_out, sr)
+
+    assert centroid_pink_post < centroid_white * 0.7
+    assert centroid_mixed_post < centroid_white * 0.7
+    assert centroid_pink_post < 2200.0
+    assert centroid_mixed_post < 2200.0
 
 
 if __name__ == "__main__":

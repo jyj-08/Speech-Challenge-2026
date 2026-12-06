@@ -198,6 +198,8 @@ def run_pipeline(
     max_snr_db: float = 0.0,
     central_freq: float = 1400.0,
     q: float = 0.707,
+    noise_type: str = "white",
+    post_filter: bool = False,
     output_dir: str = "./checkpoints/tactical_whisper",
     epochs: int = 2,
     max_steps: int = -1,
@@ -276,6 +278,8 @@ def run_pipeline(
             max_snr_db=max_snr_db,
             central_freq=central_freq,
             q=q,
+            noise_type=noise_type,
+            post_filter=post_filter,
         )
         tactical_train_dataset = degrader.transform_dataset(raw_train_dataset)
         tactical_eval_dataset = (
@@ -651,6 +655,8 @@ if __name__ == "__main__":
     max_snr_db = deg_cfg.get("max_snr_db", 0.0)
     central_freq = deg_cfg.get("central_freq", 1400.0)
     q = deg_cfg.get("q", 0.707)
+    noise_type = deg_cfg.get("noise_type", "white")
+    post_filter = bool(deg_cfg.get("post_filter", False))
 
     output_dir = cli_args.output_dir or train_cfg.get("output_dir", "./checkpoints/tactical_whisper")
     epochs = cli_args.epochs or train_cfg.get("num_train_epochs", 2)
@@ -707,6 +713,8 @@ if __name__ == "__main__":
         max_snr_db=max_snr_db,
         central_freq=central_freq,
         q=q,
+        noise_type=noise_type,
+        post_filter=post_filter,
         output_dir=output_dir,
         epochs=epochs,
         max_steps=max_steps,
