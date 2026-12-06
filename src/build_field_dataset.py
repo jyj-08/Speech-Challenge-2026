@@ -121,6 +121,25 @@ def _fetch_playlist_video_urls(
     return video_urls
 
 
+def _extract_youtube_video_id(url: str) -> Optional[str]:
+    """Extract canonical YouTube video ID from watch, shorts, or youtu.be URLs."""
+    parsed = urlparse(url.strip())
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host == "youtu.be":
+        vid = parsed.path.strip("/").split("/")[0]
+        return vid or None
+    if "youtube.com" in host:
+        qs = parse_qs(parsed.query)
+        if "v" in qs and qs["v"]:
+            return qs["v"][0]
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 2 and parts[0].lower() in ("shorts", "embed", "live"):
+            return parts[1]
+    return None
+
+
 def expand_playlist_urls(
     urls: List[str],
     yt_dlp_cmd: Optional[List[str]] = None,
@@ -143,8 +162,9 @@ def expand_playlist_urls(
             items = [url]
 
         for item in items:
-            if item not in seen:
-                seen.add(item)
+            dedup_key = _extract_youtube_video_id(item) or item
+            if dedup_key not in seen:
+                seen.add(dedup_key)
                 expanded.append(item)
     return expanded
 
