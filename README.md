@@ -17,6 +17,9 @@ Speech-Challenge-2026/
 │
 ├── checkpoints/                # 모델 가중치 및 학습 체크포인트 (.gitignore 대상)
 │
+├── docs/                       # 기술 분석 및 실험 리포트
+│   └── field_evaluation_analysis.md # 실제 전장 무전 크로스 평가 & 도메인 스펙트럼 분석
+│
 ├── notebooks/                  # 탐색 및 코랩 실행용 노트북
 │   ├── exploration.ipynb       # EDA, 오디오 재생/시각화, 샘플 추론 비교
 │   └── run_on_colab.ipynb      # 구글 코랩(Colab) 원클릭 학습/평가 실행 템플릿
@@ -144,3 +147,19 @@ python src/eval_robustness.py \
     --custom_manifest data/field_manifest.csv \
     --checkpoint_dir checkpoints/tactical_qwen3_korean
 ```
+
+---
+
+## 📊 실전 전장 오디오 평가 및 도메인 분석 요약
+
+합성 전술 오디오(`Bandpass 1400Hz Q=0.707, SNR -5~10dB`)로 파인튜닝한 한국어 QLoRA 모델(`Qwen/Qwen3-ASR-1.7B-hf`)과 실제 전장 무전 오디오(`Custom_WAV`, 17개 클립) 간 크로스 평가 및 스펙트럼 비교 요약입니다. 자세한 분석과 고도화 로드맵은 [docs/field_evaluation_analysis.md](docs/field_evaluation_analysis.md)에서 확인할 수 있습니다.
+
+* **도메인 물리적 유사도 (`analyze_domain_realism.py`)**:
+  * **Welch PSD Cosine Similarity**: Clean `0.7205` $\rightarrow$ Synthetic `0.7801` (`+0.0596`), JSD `0.1790` $\rightarrow$ `0.1459` 감소
+  * **Mel-Spectrum Cosine Similarity**: Clean `0.7626` $\rightarrow$ Synthetic `0.8247` (`+0.0622`), JSD `0.1556` $\rightarrow$ `0.1298` 감소
+  * 300–2,500 Hz 핵심 음성 대역 구조는 유사하게 모사했으나, AWGN 합성 특성상 3 kHz 이상 고주파 에너지가 실제보다 높게 형성됨 (`Spectral Centroid`: Synthetic `3,167.4 Hz` vs Real `1,708.2 Hz`).
+* **실전 크로스 평가 (`Custom_WAV`, 17개 클립)**:
+  * **정량 결과**: `Base CER 111.96%` vs `LoRA CER 146.41%` (`+34.45%p`), `Base NormCER 133.05%` vs `LoRA NormCER 148.28%`
+  * **핵심 원인**: 극저 SNR·포성·Demucs 위상 왜곡 구간(`[2]`, `[5]`)에서의 디코더 무한 반복 환각(Repetition Loop)으로 인한 삽입 오류 급증, 및 화면 자막과 분할 오디오 간 시간 정렬 오차.
+  * **도메인 적응 성과**: 표준 야전 무전 교신 구간(`[1]`, `[9]`)에서는 `LoRA` 모델이 `Base` 대비 군사 어휘 및 띄어쓰기(`"전차소대 출현"`, `"항상 행복합니다"`)를 더 정확하게 복원함.
+* **향후 개선**: (1) 추론 시 `repetition_penalty`/`no_repeat_ngram_size` 적용, (2) 유색 잡음 + 후단 Bandpass/Low-pass 기반 현실적 열화 합성, (3) 발화 단위 Audio–Text 강제 정렬 및 Demucs 선택 적용.
