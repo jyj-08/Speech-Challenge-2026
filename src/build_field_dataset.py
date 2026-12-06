@@ -1,6 +1,6 @@
 """Real-world battlefield/radio audio extractor and manifest builder.
 
-Supports four workflows:
+Supports five workflows:
   1. Batch URL List (--urls_file data/urls.txt):
      Processes regular YouTube URLs and YouTube Shorts URLs line-by-line.
      Uses Korean subtitles when available, or falls back to energy-based VAD
@@ -12,14 +12,20 @@ Supports four workflows:
   3. Energy-based Speech Chunking (--auto_segment):
      Analyzes waveform short-time RMS energy to extract 3~10s valid speech chunks,
      dropping short <2s sound-effect bursts and splitting >10s spans into 8~10s chunks.
-  4. AI Draft Transcription (--auto_transcribe):
-     Transcribes extracted WAV clips lacking text via Qwen/Qwen3-ASR-1.7B-hf
+  4. Screen Hard-Sub OCR (--ocr_subtitles / --enrich_manifest):
+     Extracts hardcoded Korean subtitles from video frames (0.7s interval, bottom
+     55%~92% crop) via EasyOCR + OpenCV, merges duplicate frame reads, and marks
+     status='ocr_extracted' (prioritized ahead of AI draft transcription).
+  5. AI Draft Transcription (--auto_transcribe):
+     Transcribes remaining WAV clips lacking text via Qwen/Qwen3-ASR-1.7B-hf
      (auto-detecting CPU/CUDA and 4-bit QLoRA), fills draft transcripts, marks
-     status='ai_draft_needs_review', and saves data/field_manifest.csv for easy review.
+     status='ai_draft_needs_review', and saves data/field_manifest.csv for review.
 """
 
 import argparse
 import csv
+from difflib import SequenceMatcher
+import hashlib
 import html
 import importlib.util
 import json
@@ -711,6 +717,288 @@ def _download_source_audio(
     raise FileNotFoundError(f"Downloaded audio file not found in '{dest_dir}' for '{url}'.")
 
 
+def _video_cache_filename(url: str) -> str:
+    """Return deterministic cache filename (<video_id>.mp4 or URL hash) for a URL."""
+    vid = _extract_youtube_video_id(url)
+    if vid:
+        safe_vid = re.sub(r"[^A-Za-z0-9_-]", "_", vid)
+        return f"{safe_vid}.mp4"
+    digest = hashlib.md5(url.strip().encode("utf-8")).hexdigest()[:12]
+    return f"vid_{digest}.mp4"
+
+
+def _download_source_video(
+    yt_dlp_cmd: List[str],
+    url: str,
+    cache_dir: str,
+    idx: int,
+    logger: Any,
+) -> str:
+    """Download/reuse cached MP4 video (<=720p) for OCR frame sampling and audio extraction."""
+    os.makedirs(cache_dir, exist_ok=True)
+    cached_name = _video_cache_filename(url)
+    cached_path = os.path.join(cache_dir, cached_name)
+    if os.path.exists(cached_path) and os.path.getsize(cached_path) > 1024:
+        logger.info(f"Using cached video for OCR: {cached_path}")
+        return cached_path
+
+    stem = os.path.splitext(cached_name)[0]
+    out_tmpl = os.path.join(cache_dir, f"{stem}.%(ext)s")
+    cmd = [
+        *yt_dlp_cmd,
+        "-f",
+        "best[ext=mp4][height<=720]/bestvideo[height<=720]+bestaudio/best",
+        "--merge-output-format",
+        "mp4",
+        "--no-playlist",
+        "--quiet",
+        "--no-warnings",
+        "-o",
+        out_tmpl,
+        url,
+    ]
+    logger.info(f"Downloading source video (for audio + OCR): {url}")
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"yt-dlp video download failed for '{url}': {proc.stderr.strip()}")
+
+    if os.path.exists(cached_path) and os.path.getsize(cached_path) > 1024:
+        return cached_path
+    for fname in os.listdir(cache_dir):
+        if fname.startswith(f"{stem}.") and not fname.endswith(".part"):
+            return os.path.join(cache_dir, fname)
+
+    raise FileNotFoundError(f"Downloaded video file not found in '{cache_dir}' for '{url}'.")
+
+
+def check_ocr_dependencies() -> Tuple[bool, str]:
+    """Verify opencv-python-headless (cv2) and easyocr are importable."""
+    missing = []
+    if importlib.util.find_spec("cv2") is None:
+        missing.append("opencv-python-headless")
+    if importlib.util.find_spec("easyocr") is None:
+        missing.append("easyocr")
+    if missing:
+        msg = (
+            f"OCR dependency missing ({', '.join(missing)}). "
+            f"Install with: pip install easyocr opencv-python-headless"
+        )
+        return False, msg
+    return True, ""
+
+
+def create_easyocr_reader(
+    languages: Optional[List[str]] = None,
+    gpu: Optional[bool] = None,
+) -> Any:
+    """Create EasyOCR Reader(['ko', 'en']) with automatic CUDA detection."""
+    ok, err_msg = check_ocr_dependencies()
+    if not ok:
+        raise RuntimeError(err_msg)
+    import easyocr
+    import torch
+
+    if languages is None:
+        languages = ["ko", "en"]
+    if gpu is None:
+        gpu = bool(torch.cuda.is_available())
+    return easyocr.Reader(languages, gpu=gpu)
+
+
+def crop_subtitle_region(
+    frame: np.ndarray,
+    crop_top_ratio: float = 0.55,
+    crop_bottom_ratio: float = 0.92,
+) -> np.ndarray:
+    """Crop bottom subtitle region (default 55%~92% height) to exclude top logos/headlines."""
+    if frame is None or frame.ndim < 2 or frame.shape[0] == 0 or frame.shape[1] == 0:
+        raise ValueError("Invalid video frame for subtitle cropping.")
+    height = frame.shape[0]
+    top_ratio = max(0.0, min(0.98, float(crop_top_ratio)))
+    bot_ratio = max(top_ratio + 0.02, min(1.0, float(crop_bottom_ratio)))
+    y1 = max(0, min(height - 1, int(round(height * top_ratio))))
+    y2 = max(y1 + 1, min(height, int(round(height * bot_ratio))))
+    return frame[y1:y2, :]
+
+
+def sample_video_frames(
+    video_path: str,
+    start_sec: float,
+    end_sec: float,
+    interval_sec: float = 0.7,
+) -> List[Tuple[float, np.ndarray]]:
+    """Sample frames from video_path between start_sec and end_sec every interval_sec seconds."""
+    if importlib.util.find_spec("cv2") is None:
+        raise RuntimeError(
+            "opencv-python-headless (cv2) is required for frame extraction. "
+            "Install with: pip install opencv-python-headless"
+        )
+    import cv2
+
+    if not os.path.exists(video_path):
+        raise FileNotFoundError(f"Video file not found for OCR: {video_path}")
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        cap.release()
+        raise RuntimeError(f"Failed to open video file via OpenCV: {video_path}")
+
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        frame_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        video_dur = (frame_count / fps) if (fps > 0.0 and frame_count > 0.0) else None
+
+        s_t = max(0.0, float(start_sec))
+        e_t = max(s_t, float(end_sec))
+        if video_dur is not None and video_dur > 0.05:
+            s_t = min(s_t, max(0.0, video_dur - 0.05))
+            e_t = min(e_t, max(s_t, video_dur - 0.02))
+
+        step = max(0.1, float(interval_sec))
+        timestamps: List[float] = []
+        t = s_t
+        while t <= e_t + 1e-6:
+            timestamps.append(t)
+            t += step
+        if not timestamps:
+            timestamps.append(0.5 * (s_t + e_t))
+
+        frames: List[Tuple[float, np.ndarray]] = []
+        for ts in timestamps:
+            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+            ok, frame = cap.read()
+            if ok and frame is not None and frame.size > 0:
+                frames.append((ts, frame))
+        return frames
+    finally:
+        cap.release()
+
+
+def extract_text_from_frame_ocr(
+    reader: Any,
+    cropped_frame: np.ndarray,
+    min_confidence: float = 0.25,
+) -> str:
+    """Run EasyOCR reader on cropped frame and return detections sorted in reading order."""
+    raw_results = reader.readtext(cropped_frame, detail=1, paragraph=False)
+    if not raw_results:
+        return ""
+
+    frame_h = cropped_frame.shape[0] if getattr(cropped_frame, "ndim", 0) >= 1 else 100
+    line_tol = max(12.0, float(frame_h) * 0.06)
+
+    detections: List[Tuple[float, float, str]] = []
+    for entry in raw_results:
+        if isinstance(entry, str):
+            text_val, conf, y_c, x_l = entry, 1.0, 0.0, 0.0
+        elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
+            bbox = entry[0]
+            text_val = str(entry[1])
+            conf = float(entry[2]) if len(entry) >= 3 and entry[2] is not None else 1.0
+            try:
+                xs = [float(pt[0]) for pt in bbox]
+                ys = [float(pt[1]) for pt in bbox]
+                x_l = min(xs)
+                y_c = 0.5 * (min(ys) + max(ys))
+            except Exception:
+                x_l, y_c = 0.0, 0.0
+        else:
+            continue
+
+        if conf < min_confidence:
+            continue
+        cleaned = re.sub(r"\s+", " ", text_val).strip()
+        if not cleaned or re.fullmatch(r"[\W_]+", cleaned):
+            continue
+        detections.append((y_c, x_l, cleaned))
+
+    if not detections:
+        return ""
+
+    # Sort top-to-bottom (bucketed into visual rows), then left-to-right
+    detections.sort(key=lambda item: (item[0], item[1]))
+    rows: List[List[Tuple[float, float, str]]] = []
+    for det in detections:
+        if not rows or abs(det[0] - rows[-1][0][0]) > line_tol:
+            rows.append([det])
+        else:
+            rows[-1].append(det)
+
+    line_strings = []
+    for row in rows:
+        row.sort(key=lambda item: item[1])
+        line_strings.append(" ".join(item[2] for item in row))
+
+    return re.sub(r"\s+", " ", " ".join(line_strings)).strip()
+
+
+def merge_ocr_subtitle_lines(
+    frame_texts: List[str],
+    similarity_threshold: float = 0.78,
+) -> str:
+    """Deduplicate repeated/jittered consecutive OCR strings and merge into one clean sentence."""
+    merged: List[str] = []
+    for raw in frame_texts:
+        cur = re.sub(r"\s+", " ", str(raw or "")).strip()
+        if not cur or re.fullmatch(r"[\W_]+", cur):
+            continue
+
+        if not merged:
+            merged.append(cur)
+            continue
+
+        prev = merged[-1]
+        if cur == prev:
+            continue
+        # Substring containment (typing/fade-in/fade-out expansion)
+        if cur in prev:
+            continue
+        if prev in cur:
+            merged[-1] = cur
+            continue
+
+        # Fuzzy near-duplicate from single-character OCR jitter
+        ratio = SequenceMatcher(None, prev, cur).ratio()
+        if ratio >= similarity_threshold:
+            if len(cur) > len(prev):
+                merged[-1] = cur
+            continue
+
+        # Suppress immediate flicker repeat of previous-but-one line
+        if len(merged) >= 2 and SequenceMatcher(None, merged[-2], cur).ratio() >= 0.90:
+            continue
+
+        merged.append(cur)
+
+    return re.sub(r"\s+", " ", " ".join(merged)).strip()
+
+
+def extract_ocr_subtitle_for_clip(
+    video_path: str,
+    start_sec: float,
+    end_sec: float,
+    reader: Any,
+    interval_sec: float = 0.7,
+    crop_top_ratio: float = 0.55,
+    crop_bottom_ratio: float = 0.92,
+    frame_sampler: Optional[Callable[[str, float, float, float], List[Tuple[float, np.ndarray]]]] = None,
+) -> str:
+    """Sample frames in [start_sec, end_sec], crop subtitle zone, OCR each, and merge text."""
+    sampler = frame_sampler or sample_video_frames
+    sampled = sampler(video_path, start_sec, end_sec, interval_sec)
+    frame_texts: List[str] = []
+    for _, frame in sampled:
+        cropped = crop_subtitle_region(
+            frame,
+            crop_top_ratio=crop_top_ratio,
+            crop_bottom_ratio=crop_bottom_ratio,
+        )
+        txt = extract_text_from_frame_ocr(reader, cropped)
+        if txt:
+            frame_texts.append(txt)
+    return merge_ocr_subtitle_lines(frame_texts)
+
+
 def _convert_to_full_wav(
     ffmpeg_bin: str,
     src_audio_path: str,
@@ -936,6 +1224,350 @@ def _apply_auto_transcription(
     return drafted_count
 
 
+def _sources_json_path(manifest_path: str) -> str:
+    """Return sidecar metadata JSON path storing clip provenance (url, start, end, video_path)."""
+    return f"{os.path.splitext(manifest_path)[0]}.sources.json"
+
+
+def _load_sources_metadata(manifest_path: str) -> Dict[str, Dict[str, Any]]:
+    path = _sources_json_path(manifest_path)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_sources_metadata(
+    manifest_path: str,
+    items: List[Dict[str, Any]],
+) -> None:
+    """Persist clip -> source provenance mapping for fast --enrich_manifest OCR re-runs."""
+    meta = _load_sources_metadata(manifest_path)
+    changed = False
+    for item in items:
+        rel_path = str(item.get("rel_wav_path") or item.get("audio_filepath") or "").replace("\\", "/")
+        url = item.get("url")
+        start = item.get("start")
+        end = item.get("end")
+        if rel_path and url and start is not None and end is not None:
+            meta[rel_path] = {
+                "url": str(url),
+                "start": float(start),
+                "end": float(end),
+                "video_path": item.get("video_path") or meta.get(rel_path, {}).get("video_path"),
+            }
+            changed = True
+    if not changed:
+        return
+    out_path = _sources_json_path(manifest_path)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+
+
+def _apply_ocr_subtitles(
+    items: List[Dict[str, Any]],
+    ocr_reader: Optional[Any] = None,
+    interval_sec: float = 0.7,
+    crop_top_ratio: float = 0.55,
+    crop_bottom_ratio: float = 0.92,
+    overwrite_all: bool = False,
+    frame_sampler: Optional[Callable[[str, float, float, float], List[Tuple[float, np.ndarray]]]] = None,
+    logger: Optional[Any] = None,
+) -> int:
+    """Populate clips lacking subtitle_ok/manual_ok text via screen-subtitle OCR."""
+    targets: List[Dict[str, Any]] = []
+    for item in items:
+        status = str(item.get("status") or "").strip()
+        text = str(item.get("text") or "").strip()
+        is_protected = (status in ("subtitle_ok", "manual_ok")) and bool(text)
+        if not overwrite_all and is_protected:
+            continue
+        video_path = item.get("video_path")
+        start_sec = item.get("start")
+        end_sec = item.get("end")
+        if video_path and start_sec is not None and end_sec is not None and float(end_sec) > float(start_sec):
+            targets.append(item)
+
+    if not targets:
+        return 0
+
+    if ocr_reader is None:
+        ocr_reader = create_easyocr_reader(languages=["ko", "en"])
+
+    if logger:
+        logger.info(
+            f"\n[Screen OCR Subtitles] {len(targets)}개 클립 대상 화면 하단 자막 OCR 추출을 시작합니다 "
+            f"(interval={interval_sec:g}s, crop={int(crop_top_ratio * 100)}%~{int(crop_bottom_ratio * 100)}%)..."
+        )
+
+    extracted_count = 0
+    for item in targets:
+        ocr_text = extract_ocr_subtitle_for_clip(
+            video_path=str(item["video_path"]),
+            start_sec=float(item["start"]),
+            end_sec=float(item["end"]),
+            reader=ocr_reader,
+            interval_sec=interval_sec,
+            crop_top_ratio=crop_top_ratio,
+            crop_bottom_ratio=crop_bottom_ratio,
+            frame_sampler=frame_sampler,
+        )
+        if ocr_text:
+            item["text"] = ocr_text
+            item["status"] = "ocr_extracted"
+            extracted_count += 1
+            if logger:
+                rel = item.get("rel_wav_path") or item.get("audio_filepath")
+                logger.info(f"  [ocr_extracted] {rel} -> \"{ocr_text}\"")
+        elif logger:
+            rel = item.get("rel_wav_path") or item.get("audio_filepath")
+            logger.info(f"  [OCR 미검출 - 기존 상태 유지] {rel} (status={item.get('status')})")
+
+    return extracted_count
+
+
+def _locate_clip_in_videos(
+    clip_wav_path: str,
+    video_tracks: List[Dict[str, Any]],
+    downsample_factor: int = 8,
+) -> Optional[Tuple[str, str, float, float]]:
+    """Find best-matching (url, video_path, start_sec, end_sec) via FFT waveform correlation."""
+    from scipy.signal import correlate
+
+    if not os.path.exists(clip_wav_path) or not video_tracks:
+        return None
+    clip_wav, sr = sf.read(clip_wav_path, dtype="float32")
+    if clip_wav.ndim > 1:
+        clip_wav = np.mean(clip_wav, axis=1)
+    clip_ds = clip_wav[::downsample_factor].astype(np.float64)
+    clip_ds -= float(np.mean(clip_ds))
+    clip_norm = float(np.linalg.norm(clip_ds))
+    if len(clip_ds) < 10 or clip_norm < 1e-6:
+        return None
+
+    ds_sr = float(sr) / float(downsample_factor)
+    clip_dur = len(clip_wav) / float(sr)
+
+    best_score = -1.0
+    best_match: Optional[Tuple[str, str, float, float]] = None
+    for track in video_tracks:
+        vid_ds = track["audio_ds"]
+        if len(vid_ds) < len(clip_ds):
+            continue
+        corr = correlate(vid_ds, clip_ds, mode="valid", method="fft")
+        # Normalize against local sliding window RMS for fair comparison across videos
+        win_sq = np.convolve(vid_ds ** 2, np.ones(len(clip_ds), dtype=np.float64), mode="valid")
+        denom = clip_norm * np.sqrt(np.maximum(win_sq, 1e-9))
+        norm_corr = corr / denom
+        best_idx = int(np.argmax(norm_corr))
+        score = float(norm_corr[best_idx])
+        if score > best_score:
+            best_score = score
+            start_sec = float(best_idx) / ds_sr
+            end_sec = min(track["duration_sec"], start_sec + clip_dur)
+            best_match = (track["url"], track["video_path"], start_sec, end_sec)
+
+    if best_match is None or best_score < 0.05:
+        return None
+    return best_match
+
+
+def enrich_manifest_with_ocr(
+    manifest_path: str = "data/field_manifest.csv",
+    urls_file: Optional[str] = None,
+    input_csv: Optional[str] = None,
+    video_cache_dir: str = "data/video_cache",
+    ocr_interval: float = 0.7,
+    ocr_crop_top: float = 0.55,
+    ocr_crop_bottom: float = 0.92,
+    overwrite_all: bool = False,
+    ocr_reader: Optional[Any] = None,
+    video_fetcher: Optional[Callable[[str, str, int], str]] = None,
+    frame_sampler: Optional[Callable[[str, float, float, float], List[Tuple[float, np.ndarray]]]] = None,
+    playlist_expander: Optional[Callable[[str], List[str]]] = None,
+    logger: Optional[Any] = None,
+) -> List[Dict[str, str]]:
+    """Enrich an existing field_manifest.csv by running screen-subtitle OCR on target clips."""
+    if logger is None:
+        logger = setup_logger("build_field_dataset")
+    if not os.path.exists(manifest_path):
+        raise FileNotFoundError(f"Manifest CSV not found: {manifest_path}")
+
+    with open(manifest_path, "r", encoding="utf-8-sig", newline="") as f:
+        rows = [
+            {
+                "audio_filepath": (r.get("audio_filepath") or "").strip(),
+                "text": (r.get("text") or "").strip(),
+                "status": (r.get("status") or "").strip() or "needs_manual_text",
+            }
+            for r in csv.DictReader(f)
+            if (r.get("audio_filepath") or "").strip()
+        ]
+
+    if not rows:
+        logger.warning(f"No rows found in manifest: {manifest_path}")
+        return []
+
+    if ocr_reader is None:
+        ok, err_msg = check_ocr_dependencies()
+        if not ok:
+            raise RuntimeError(err_msg)
+        ocr_reader = create_easyocr_reader(languages=["ko", "en"])
+
+    sources_meta = _load_sources_metadata(manifest_path)
+
+    # Secondary lookup from input_csv by positional clip index (clip_001 -> row 0) if available
+    csv_rows_lookup: Dict[int, Dict[str, str]] = {}
+    if input_csv and os.path.exists(input_csv):
+        try:
+            for c_idx, c_row in enumerate(load_clips_csv(input_csv), start=1):
+                csv_rows_lookup[c_idx] = c_row
+        except Exception:
+            pass
+
+    items: List[Dict[str, Any]] = []
+    needs_url_resolution: List[Dict[str, Any]] = []
+    yt_dlp_cmd: Optional[List[str]] = None
+    ffmpeg_bin: Optional[str] = None
+
+    def _ensure_video_for_url(url: str, v_idx: int) -> str:
+        nonlocal yt_dlp_cmd, ffmpeg_bin
+        if video_fetcher is not None:
+            return video_fetcher(url, video_cache_dir, v_idx)
+        if yt_dlp_cmd is None:
+            yt_dlp_cmd, ffmpeg_bin = check_dependencies(require_ffmpeg=True)
+        assert yt_dlp_cmd is not None
+        return _download_source_video(
+            yt_dlp_cmd=yt_dlp_cmd,
+            url=url,
+            cache_dir=video_cache_dir,
+            idx=v_idx,
+            logger=logger,
+        )
+
+    url_to_video: Dict[str, str] = {}
+    for idx, row in enumerate(rows, start=1):
+        rel_path = row["audio_filepath"].replace("\\", "/")
+        item: Dict[str, Any] = {
+            "wav_path": rel_path,
+            "rel_wav_path": rel_path,
+            "audio_filepath": rel_path,
+            "text": row["text"],
+            "status": row["status"],
+        }
+        is_target = overwrite_all or (
+            item["status"] not in ("subtitle_ok", "manual_ok") or not item["text"]
+        )
+
+        meta = sources_meta.get(rel_path)
+        if meta and meta.get("url") and meta.get("start") is not None and meta.get("end") is not None:
+            item["url"] = meta["url"]
+            item["start"] = float(meta["start"])
+            item["end"] = float(meta["end"])
+            v_path = meta.get("video_path")
+            if v_path and os.path.exists(v_path):
+                item["video_path"] = v_path
+            elif is_target:
+                if item["url"] not in url_to_video:
+                    url_to_video[item["url"]] = _ensure_video_for_url(item["url"], len(url_to_video) + 1)
+                item["video_path"] = url_to_video[item["url"]]
+        elif is_target and csv_rows_lookup:
+            match_num = re.search(r"(\d+)\.wav$", rel_path)
+            clip_num = int(match_num.group(1)) if match_num else idx
+            c_row = csv_rows_lookup.get(clip_num)
+            if c_row and c_row.get("url"):
+                item["url"] = c_row["url"]
+                item["start"] = parse_timestamp_seconds(c_row["start"])
+                item["end"] = parse_timestamp_seconds(c_row["end"])
+                if item["url"] not in url_to_video:
+                    url_to_video[item["url"]] = _ensure_video_for_url(item["url"], len(url_to_video) + 1)
+                item["video_path"] = url_to_video[item["url"]]
+
+        if is_target and not item.get("video_path"):
+            needs_url_resolution.append(item)
+        items.append(item)
+
+    # Fallback: resolve provenance by correlating clips against URLs from --urls_file / data/urls.txt
+    resolved_urls_file = urls_file or ("data/urls.txt" if os.path.exists("data/urls.txt") else None)
+    if needs_url_resolution and resolved_urls_file and os.path.exists(resolved_urls_file):
+        raw_urls = load_urls_file(resolved_urls_file)
+        if raw_urls:
+            if video_fetcher is None and yt_dlp_cmd is None:
+                yt_dlp_cmd, ffmpeg_bin = check_dependencies(require_ffmpeg=True)
+            expanded_urls = expand_playlist_urls(
+                raw_urls,
+                yt_dlp_cmd=yt_dlp_cmd,
+                playlist_expander=playlist_expander,
+                logger=logger,
+            )
+            if ffmpeg_bin is None:
+                ffmpeg_bin = shutil.which("ffmpeg")
+            if expanded_urls and ffmpeg_bin is not None:
+                logger.info(
+                    f"[OCR Provenance] 매니페스트에 원본 타임스탬프 메타데이터가 없는 "
+                    f"{len(needs_url_resolution)}개 클립의 원본 구간을 '{resolved_urls_file}' 기반으로 매칭합니다..."
+                )
+                video_tracks: List[Dict[str, Any]] = []
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    for v_idx, url in enumerate(expanded_urls, start=1):
+                        v_path = url_to_video.get(url) or _ensure_video_for_url(url, v_idx)
+                        url_to_video[url] = v_path
+                        wav_tmp = os.path.join(tmp_dir, f"vid_{v_idx:03d}.wav")
+                        _convert_to_full_wav(ffmpeg_bin, v_path, wav_tmp, sample_rate=16000)
+                        vid_wav, v_sr = sf.read(wav_tmp, dtype="float32")
+                        if vid_wav.ndim > 1:
+                            vid_wav = np.mean(vid_wav, axis=1)
+                        ds = vid_wav[::8].astype(np.float64)
+                        ds -= float(np.mean(ds))
+                        video_tracks.append({
+                            "url": url,
+                            "video_path": v_path,
+                            "audio_ds": ds,
+                            "duration_sec": len(vid_wav) / float(v_sr),
+                        })
+
+                for item in needs_url_resolution:
+                    matched = _locate_clip_in_videos(item["wav_path"], video_tracks)
+                    if matched:
+                        m_url, m_vpath, m_start, m_end = matched
+                        item["url"] = m_url
+                        item["video_path"] = m_vpath
+                        item["start"] = m_start
+                        item["end"] = m_end
+
+    updated_count = _apply_ocr_subtitles(
+        items=items,
+        ocr_reader=ocr_reader,
+        interval_sec=ocr_interval,
+        crop_top_ratio=ocr_crop_top,
+        crop_bottom_ratio=ocr_crop_bottom,
+        overwrite_all=overwrite_all,
+        frame_sampler=frame_sampler,
+        logger=logger,
+    )
+
+    manifest_entries = [
+        {
+            "audio_filepath": item["rel_wav_path"],
+            "text": item["text"],
+            "status": item["status"],
+        }
+        for item in items
+    ]
+    _write_field_manifest(manifest_path, manifest_entries)
+    _save_sources_metadata(manifest_path, items)
+    logger.info(
+        f"Manifest enriched with OCR: {manifest_path} "
+        f"({updated_count} clip(s) updated to status='ocr_extracted')."
+    )
+    return manifest_entries
+
+
 def _slice_full_audio_to_clips(
     wav_array: np.ndarray,
     sample_rate: int,
@@ -970,6 +1602,8 @@ def _slice_full_audio_to_clips(
         created.append({
             "wav_path": out_wav_path,
             "rel_wav_path": rel_wav_path,
+            "start": float(s_sec),
+            "end": float(e_sec),
             "text": "",
             "status": "needs_transcription",
         })
@@ -1000,6 +1634,15 @@ def build_from_urls(
     audio_fetcher: Optional[Callable[[str, str, int], Tuple[np.ndarray, int]]] = None,
     subtitle_fetcher: Optional[Callable[[str, str], Optional[str]]] = None,
     playlist_expander: Optional[Callable[[str], List[str]]] = None,
+    ocr_subtitles: bool = False,
+    video_cache_dir: str = "data/video_cache",
+    ocr_interval: float = 0.7,
+    ocr_crop_top: float = 0.55,
+    ocr_crop_bottom: float = 0.92,
+    ocr_overwrite_all: bool = False,
+    ocr_reader: Optional[Any] = None,
+    video_fetcher: Optional[Callable[[str, str, int], str]] = None,
+    frame_sampler: Optional[Callable[[str, float, float, float], List[Tuple[float, np.ndarray]]]] = None,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
     """Batch-process regular YouTube, Shorts, and Playlist URLs into field WAVs & manifest."""
@@ -1009,9 +1652,15 @@ def build_from_urls(
     if not urls:
         raise ValueError("No valid URLs found to process.")
 
+    if ocr_subtitles and ocr_reader is None:
+        ok, err_msg = check_ocr_dependencies()
+        if not ok:
+            raise RuntimeError(err_msg)
+        ocr_reader = create_easyocr_reader(languages=["ko", "en"])
+
     yt_dlp_cmd: Optional[List[str]] = None
     ffmpeg_bin: Optional[str] = None
-    if audio_fetcher is None:
+    if audio_fetcher is None or (ocr_subtitles and video_fetcher is None):
         yt_dlp_cmd, ffmpeg_bin = check_dependencies(require_ffmpeg=True)
 
     urls = expand_playlist_urls(
@@ -1057,13 +1706,26 @@ def build_from_urls(
                 if max_clips is not None and max_clips > 0:
                     sub_segments = sub_segments[:max_clips]
 
-            # 2. Load/download full 16kHz Mono PCM16 WAV once per URL
+            # 2. Load/download full 16kHz Mono PCM16 WAV (and cached video when OCR is enabled)
             if not sub_segments and not auto_segment:
                 logger.warning(
                     f"No '{sub_lang}' subtitle segments found for '{url}'. "
                     f"(--auto_segment 옵션 사용 시 오디오 에너지 기반 자동 분할 가능) Skipping."
                 )
                 continue
+
+            cached_video_path: Optional[str] = None
+            if ocr_subtitles:
+                if video_fetcher is not None:
+                    cached_video_path = video_fetcher(url, video_cache_dir, u_idx)
+                elif yt_dlp_cmd is not None:
+                    cached_video_path = _download_source_video(
+                        yt_dlp_cmd=yt_dlp_cmd,
+                        url=url,
+                        cache_dir=video_cache_dir,
+                        idx=u_idx,
+                        logger=logger,
+                    )
 
             full_wav_path = os.path.join(tmp_dir, f"full_{u_idx:03d}.wav")
             if audio_fetcher is not None:
@@ -1072,7 +1734,7 @@ def build_from_urls(
                     sf.write(full_wav_path, np.asarray(wav_array, dtype=np.float32), sr, subtype="PCM_16")
             else:
                 assert yt_dlp_cmd is not None and ffmpeg_bin is not None
-                raw_audio_path = _download_source_audio(
+                raw_media_path = cached_video_path or _download_source_audio(
                     yt_dlp_cmd=yt_dlp_cmd,
                     url=url,
                     dest_dir=tmp_dir,
@@ -1081,7 +1743,7 @@ def build_from_urls(
                 )
                 _convert_to_full_wav(
                     ffmpeg_bin=ffmpeg_bin,
-                    src_audio_path=raw_audio_path,
+                    src_audio_path=raw_media_path,
                     out_wav_path=full_wav_path,
                     sample_rate=sample_rate,
                 )
@@ -1126,6 +1788,10 @@ def build_from_urls(
                     processed_clips.append({
                         "wav_path": out_wav_path,
                         "rel_wav_path": rel_wav_path,
+                        "url": url,
+                        "video_path": cached_video_path,
+                        "start": float(seg["start"]),
+                        "end": float(seg["end"]),
                         "text": seg["text"],
                         "status": "subtitle_ok",
                     })
@@ -1154,10 +1820,26 @@ def build_from_urls(
                     skip_existing=skip_existing,
                     logger=logger,
                 )
+                for seg_item in seg_items:
+                    seg_item["url"] = url
+                    seg_item["video_path"] = cached_video_path
                 processed_clips.extend(seg_items)
                 next_clip_idx += len(seg_items)
 
-    # 3. AI Draft Transcription for clips without subtitle text
+    # 3. Screen Hard-Sub OCR for clips without subtitle_ok (prioritized over AI ASR draft)
+    if ocr_subtitles:
+        _apply_ocr_subtitles(
+            items=processed_clips,
+            ocr_reader=ocr_reader,
+            interval_sec=ocr_interval,
+            crop_top_ratio=ocr_crop_top,
+            crop_bottom_ratio=ocr_crop_bottom,
+            overwrite_all=ocr_overwrite_all,
+            frame_sampler=frame_sampler,
+            logger=logger,
+        )
+
+    # 4. AI Draft Transcription for clips still lacking text
     if auto_transcribe:
         drafted = _apply_auto_transcription(
             items=processed_clips,
@@ -1188,6 +1870,7 @@ def build_from_urls(
         for item in processed_clips
     ]
     _write_field_manifest(manifest_path, manifest_entries)
+    _save_sources_metadata(manifest_path, processed_clips)
     logger.info(
         f"Manifest saved: {manifest_path} ({len(manifest_entries)} clip(s))."
     )
@@ -1208,15 +1891,29 @@ def build_field_dataset(
     language: str = "Korean",
     use_4bit: Optional[bool] = None,
     transcriber: Optional[Callable[[str], str]] = None,
+    ocr_subtitles: bool = False,
+    video_cache_dir: str = "data/video_cache",
+    ocr_interval: float = 0.7,
+    ocr_crop_top: float = 0.55,
+    ocr_crop_bottom: float = 0.92,
+    ocr_overwrite_all: bool = False,
+    ocr_reader: Optional[Any] = None,
+    frame_sampler: Optional[Callable[[str, float, float, float], List[Tuple[float, np.ndarray]]]] = None,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
-    """Download, trim, optionally AI-draft-transcribe CSV clips, and build field_manifest.csv."""
+    """Download, trim, optionally OCR / AI-draft-transcribe CSV clips, and build field_manifest.csv."""
     if logger is None:
         logger = setup_logger("build_field_dataset")
 
     rows = load_clips_csv(input_csv)
     if not rows:
         raise ValueError(f"No clip rows found in '{input_csv}'.")
+
+    if ocr_subtitles and ocr_reader is None:
+        ok, err_msg = check_ocr_dependencies()
+        if not ok:
+            raise RuntimeError(err_msg)
+        ocr_reader = create_easyocr_reader(languages=["ko", "en"])
 
     yt_dlp_cmd, ffmpeg_bin = check_dependencies(require_ffmpeg=True)
     assert ffmpeg_bin is not None
@@ -1239,9 +1936,9 @@ def build_field_dataset(
                     f"실제 YouTube URL로 교체한 뒤 다시 실행해 주세요."
                 )
                 continue
-            if not text and not auto_transcribe:
+            if not text and not auto_transcribe and not ocr_subtitles:
                 logger.warning(
-                    f"[Row {idx}] Empty text. (--auto_transcribe 옵션 사용 시 AI 초안 자동 생성 가능) Skipping."
+                    f"[Row {idx}] Empty text. (--ocr_subtitles 또는 --auto_transcribe 옵션 사용 가능) Skipping."
                 )
                 continue
 
@@ -1251,6 +1948,15 @@ def build_field_dataset(
             clip_name = f"clip_{idx:03d}.wav"
             out_wav_path = os.path.join(output_dir, clip_name)
             rel_wav_path = out_wav_path.replace("\\", "/")
+
+            if ocr_subtitles and url not in downloaded_cache:
+                downloaded_cache[url] = _download_source_video(
+                    yt_dlp_cmd=yt_dlp_cmd,
+                    url=url,
+                    cache_dir=video_cache_dir,
+                    idx=len(downloaded_cache) + 1,
+                    logger=logger,
+                )
 
             if skip_existing and os.path.exists(out_wav_path) and os.path.getsize(out_wav_path) > 44:
                 logger.info(f"[{idx}/{len(rows)}] Skipping existing clip: {rel_wav_path}")
@@ -1295,9 +2001,30 @@ def build_field_dataset(
                 "row_index": idx - 1,
                 "wav_path": out_wav_path,
                 "rel_wav_path": rel_wav_path,
+                "url": url,
+                "video_path": downloaded_cache.get(url) if ocr_subtitles else None,
+                "start": float(start_sec),
+                "end": float(end_sec),
                 "text": text,
                 "status": "manual_ok" if text else "needs_transcription",
             })
+
+    if ocr_subtitles:
+        ocr_count = _apply_ocr_subtitles(
+            items=processed_clips,
+            ocr_reader=ocr_reader,
+            interval_sec=ocr_interval,
+            crop_top_ratio=ocr_crop_top,
+            crop_bottom_ratio=ocr_crop_bottom,
+            overwrite_all=ocr_overwrite_all,
+            frame_sampler=frame_sampler,
+            logger=logger,
+        )
+        if ocr_count:
+            for item in processed_clips:
+                if item["status"] == "ocr_extracted":
+                    rows[item["row_index"]]["text"] = item["text"]
+            write_clips_csv(input_csv, rows)
 
     if auto_transcribe:
         drafted_count = _apply_auto_transcription(
@@ -1330,6 +2057,7 @@ def build_field_dataset(
         if item["text"]
     ]
     _write_field_manifest(manifest_path, manifest_entries)
+    _save_sources_metadata(manifest_path, processed_clips)
 
     logger.info(
         f"Manifest saved: {manifest_path} ({len(manifest_entries)} clip(s) ready for eval_robustness.py --mode custom)"
@@ -1426,6 +2154,46 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Force 4-bit QLoRA quantization for --auto_transcribe (auto-enabled on CUDA if available)",
     )
+    parser.add_argument(
+        "--ocr_subtitles",
+        action="store_true",
+        help="Extract hardcoded screen subtitles (bottom 55%%~92%% frame region) via EasyOCR + OpenCV",
+    )
+    parser.add_argument(
+        "--enrich_manifest",
+        type=str,
+        default=None,
+        help="Existing field_manifest.csv path to enrich with screen-subtitle OCR",
+    )
+    parser.add_argument(
+        "--video_cache_dir",
+        type=str,
+        default="data/video_cache",
+        help="Directory to cache downloaded MP4 videos for OCR reuse (default: data/video_cache)",
+    )
+    parser.add_argument(
+        "--ocr_interval",
+        type=float,
+        default=0.7,
+        help="Frame sampling interval in seconds for --ocr_subtitles (default: 0.7)",
+    )
+    parser.add_argument(
+        "--ocr_crop_top",
+        type=float,
+        default=0.55,
+        help="Top height ratio for bottom subtitle crop (default: 0.55)",
+    )
+    parser.add_argument(
+        "--ocr_crop_bottom",
+        type=float,
+        default=0.92,
+        help="Bottom height ratio for bottom subtitle crop (default: 0.92)",
+    )
+    parser.add_argument(
+        "--ocr_overwrite_all",
+        action="store_true",
+        help="Run OCR on all rows (including existing subtitle_ok/manual_ok) during enrichment/build",
+    )
     return parser.parse_args()
 
 
@@ -1433,6 +2201,20 @@ def main() -> None:
     args = parse_args()
     logger = setup_logger("build_field_dataset")
     try:
+        if args.enrich_manifest:
+            enrich_manifest_with_ocr(
+                manifest_path=args.enrich_manifest,
+                urls_file=args.urls_file,
+                input_csv=args.input_csv,
+                video_cache_dir=args.video_cache_dir,
+                ocr_interval=args.ocr_interval,
+                ocr_crop_top=args.ocr_crop_top,
+                ocr_crop_bottom=args.ocr_crop_bottom,
+                overwrite_all=args.ocr_overwrite_all,
+                logger=logger,
+            )
+            return
+
         if args.urls_file:
             urls = load_urls_file(args.urls_file)
             build_from_urls(
@@ -1453,19 +2235,25 @@ def main() -> None:
                 asr_model_family=args.asr_model_family,
                 language=args.language,
                 use_4bit=args.use_4bit,
+                ocr_subtitles=args.ocr_subtitles,
+                video_cache_dir=args.video_cache_dir,
+                ocr_interval=args.ocr_interval,
+                ocr_crop_top=args.ocr_crop_top,
+                ocr_crop_bottom=args.ocr_crop_bottom,
+                ocr_overwrite_all=args.ocr_overwrite_all,
                 logger=logger,
             )
             return
 
         if args.extract_from_url:
-            if args.auto_segment or args.remove_bgm:
+            if args.auto_segment or args.remove_bgm or args.ocr_subtitles:
                 build_from_urls(
                     urls=[args.extract_from_url],
                     output_dir=args.output_dir,
                     manifest_path=args.manifest_path,
                     sample_rate=args.sample_rate,
                     skip_existing=args.skip_existing,
-                    auto_segment=args.auto_segment or args.remove_bgm,
+                    auto_segment=args.auto_segment or args.remove_bgm or args.ocr_subtitles,
                     auto_transcribe=args.auto_transcribe,
                     remove_bgm=args.remove_bgm,
                     demucs_model=args.demucs_model,
@@ -1477,6 +2265,12 @@ def main() -> None:
                     asr_model_family=args.asr_model_family,
                     language=args.language,
                     use_4bit=args.use_4bit,
+                    ocr_subtitles=args.ocr_subtitles,
+                    video_cache_dir=args.video_cache_dir,
+                    ocr_interval=args.ocr_interval,
+                    ocr_crop_top=args.ocr_crop_top,
+                    ocr_crop_bottom=args.ocr_crop_bottom,
+                    ocr_overwrite_all=args.ocr_overwrite_all,
                     logger=logger,
                 )
                 return
@@ -1509,6 +2303,12 @@ def main() -> None:
             asr_model_family=args.asr_model_family,
             language=args.language,
             use_4bit=args.use_4bit,
+            ocr_subtitles=args.ocr_subtitles,
+            video_cache_dir=args.video_cache_dir,
+            ocr_interval=args.ocr_interval,
+            ocr_crop_top=args.ocr_crop_top,
+            ocr_crop_bottom=args.ocr_crop_bottom,
+            ocr_overwrite_all=args.ocr_overwrite_all,
             logger=logger,
         )
     except RuntimeError as err:

@@ -18,12 +18,16 @@ from unittest.mock import patch
 from src.build_field_dataset import (
     build_field_dataset,
     build_from_urls,
+    crop_subtitle_region,
     detect_speech_segments,
+    enrich_manifest_with_ocr,
     expand_playlist_urls,
     extract_candidates_from_url,
+    extract_ocr_subtitle_for_clip,
     is_playlist_url,
     load_clips_csv,
     load_urls_file,
+    merge_ocr_subtitle_lines,
     merge_subtitle_segments,
     parse_subtitle_cues,
     parse_timestamp_seconds,
@@ -436,6 +440,145 @@ def test_separate_vocals_with_demucs_converts_to_16k_mono(tmp_path):
     assert info.samplerate == 16000
     assert info.channels == 1
     assert info.subtype == "PCM_16"
+
+
+def test_crop_subtitle_region_and_merge_ocr_lines():
+    """Verify 55%~92% bottom crop removes top banners and merges repeated/jittered OCR lines."""
+    # Create dummy 720x1280 frame with top headline band vs bottom subtitle band vs progress bar
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    frame[50:150, :, :] = 255   # Top news headline / station logo zone (<55%)
+    frame[450:550, :, :] = 128  # Target subtitle band (55%~92%, rows 396..662)
+    frame[680:715, :, :] = 64   # Bottom UI bar (>92%)
+
+    cropped = crop_subtitle_region(frame, crop_top_ratio=0.55, crop_bottom_ratio=0.92)
+    assert cropped.shape == (662 - 396, 1280, 3)
+    # Top white headline must be excluded, only mid-gray target subtitle band remains
+    assert int(cropped.max()) == 128
+    assert int(cropped.min()) == 0
+
+    raw_reads = [
+        "",
+        "적 전차",
+        "적 전차 소대 출현",
+        "적 전차 소대 출현",       # exact consecutive duplicate
+        "적 전차 소대 출힌",       # 1-char OCR jitter
+        "현시간부로 기동 개시",
+        "현시간부로 기동 개시",
+        "!!!",                     # pure punctuation noise
+    ]
+    merged = merge_ocr_subtitle_lines(raw_reads)
+    assert merged == "적 전차 소대 출현 현시간부로 기동 개시"
+
+
+def test_ocr_subtitle_extraction_priority_and_enrich_manifest(tmp_path):
+    """Verify synthetic-frame OCR extracts bottom hardsubs, prioritizes over AI draft, and enriches manifest."""
+    from PIL import Image, ImageDraw
+
+    def _make_dummy_frame(ts_sec: float, has_bottom_text: bool = True) -> np.ndarray:
+        img = Image.new("RGB", (640, 360), color=(0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        # Top headline decoy (y < 55% of 360 = 198): should be cropped out
+        draw.rectangle([20, 20, 420, 70], fill=(255, 255, 255))
+        draw.text((30, 35), "TOP_NEWS_HEADLINE", fill=(0, 0, 0))
+        if has_bottom_text:
+            # Bottom subtitle band (55%~92% of 360 = 198..331)
+            tag_val = 100 if ts_sec < 1.8 else 200
+            draw.rectangle([80, 240, 560, 295], fill=(tag_val, tag_val, tag_val))
+            draw.text((100, 255), f"SUB_{tag_val}", fill=(0, 0, 0))
+        return np.asarray(img, dtype=np.uint8)
+
+    class _FakeOCRReader:
+        def readtext(self, cropped_frame, detail=1, paragraph=False):
+            # Confirm top decoy white bar (255) was removed by crop
+            assert cropped_frame.shape[0] == int(round(360 * 0.92)) - int(round(360 * 0.55))
+            peak = int(cropped_frame.max())
+            if peak == 0:
+                return []
+            if peak <= 120:
+                return [
+                    ([[10, 40], [180, 40], [180, 70], [10, 70]], "본부 여기는", 0.92),
+                    ([[190, 40], [340, 40], [340, 70], [190, 70]], "알파원", 0.95),
+                    ([[10, 80], [200, 80], [200, 100], [10, 100]], "noise_low_conf", 0.10),
+                ]
+            return [([[10, 40], [320, 40], [320, 70], [10, 70]], "지원 사격 요청", 0.94)]
+
+    reader = _FakeOCRReader()
+    fake_video = tmp_path / "dummy_video.mp4"
+    fake_video.write_bytes(b"fake_mp4")
+
+    def _fake_sampler(video_path: str, start_sec: float, end_sec: float, interval_sec: float):
+        assert interval_sec == pytest.approx(0.7)
+        samples = []
+        t = start_sec
+        while t <= end_sec + 1e-6:
+            samples.append((t, _make_dummy_frame(t, has_bottom_text=(video_path == str(fake_video)))))
+            t += interval_sec
+        return samples
+
+    ocr_text = extract_ocr_subtitle_for_clip(
+        video_path=str(fake_video),
+        start_sec=0.0,
+        end_sec=2.5,
+        reader=reader,
+        interval_sec=0.7,
+        frame_sampler=_fake_sampler,
+    )
+    assert ocr_text == "본부 여기는 알파원 지원 사격 요청"
+
+    # End-to-end build_from_urls: OCR should fill VAD clip before auto_transcribe runs
+    out_dir = tmp_path / "field_audio"
+    manifest_csv = tmp_path / "field_manifest.csv"
+    sr = 16000
+    t_axis = np.linspace(0, 4.0, 4 * sr, endpoint=False)
+    active_wav = (0.3 * np.sin(2 * np.pi * 440.0 * t_axis)).astype(np.float32)
+
+    asr_calls = []
+    entries = build_from_urls(
+        urls=["https://www.youtube.com/shorts/TEST_OCR_1"],
+        output_dir=str(out_dir),
+        manifest_path=str(manifest_csv),
+        sample_rate=sr,
+        auto_segment=True,
+        auto_transcribe=True,
+        ocr_subtitles=True,
+        ocr_reader=reader,
+        audio_fetcher=lambda url, d, i: (active_wav, sr),
+        subtitle_fetcher=lambda url, d: None,
+        video_fetcher=lambda url, d, i: str(fake_video),
+        frame_sampler=_fake_sampler,
+        transcriber=lambda p: (asr_calls.append(p) or "fallback_asr"),
+    )
+    assert len(entries) == 1
+    assert entries[0]["status"] == "ocr_extracted"
+    assert entries[0]["text"] == "본부 여기는 알파원 지원 사격 요청"
+    assert asr_calls == []  # ASR skipped because OCR already filled text
+
+    # Enrich existing manifest containing subtitle_ok + ai_draft_needs_review + needs_manual_text
+    enrich_manifest = tmp_path / "enrich_manifest.csv"
+    with open(enrich_manifest, "w", encoding="utf-8", newline="") as f:
+        f.write("audio_filepath,text,status\n")
+        f.write(f"{out_dir / 'c1.wav'},기존 자막 텍스트,subtitle_ok\n")
+        f.write(f"{out_dir / 'c2.wav'},야 야 야,ai_draft_needs_review\n")
+        f.write(f"{out_dir / 'c3.wav'},,needs_manual_text\n")
+
+    sources_path = tmp_path / "enrich_manifest.sources.json"
+    with open(sources_path, "w", encoding="utf-8") as f:
+        json.dump({
+            str(out_dir / "c1.wav").replace("\\", "/"): {"url": "u1", "start": 0.0, "end": 2.0, "video_path": str(fake_video)},
+            str(out_dir / "c2.wav").replace("\\", "/"): {"url": "u2", "start": 0.0, "end": 1.0, "video_path": str(fake_video)},
+            str(out_dir / "c3.wav").replace("\\", "/"): {"url": "u3", "start": 2.0, "end": 3.0, "video_path": str(fake_video)},
+        }, f)
+
+    enriched = enrich_manifest_with_ocr(
+        manifest_path=str(enrich_manifest),
+        ocr_reader=reader,
+        frame_sampler=_fake_sampler,
+    )
+    assert enriched[0] == {"audio_filepath": str(out_dir / "c1.wav").replace("\\", "/"), "text": "기존 자막 텍스트", "status": "subtitle_ok"}
+    assert enriched[1]["status"] == "ocr_extracted"
+    assert enriched[1]["text"] == "본부 여기는 알파원"
+    assert enriched[2]["status"] == "ocr_extracted"
+    assert enriched[2]["text"] == "지원 사격 요청"
 
 
 if __name__ == "__main__":

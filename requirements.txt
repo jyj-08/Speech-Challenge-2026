@@ -7,9 +7,11 @@ numpy
 scipy
 yt-dlp
 
-# Audio Augmentation & Degradation / Source Separation
+# Audio Augmentation & Degradation / Source Separation / OCR
 audiomentations
 demucs
+easyocr
+opencv-python-headless
 
 # Hugging Face Ecosystem & QLoRA
 datasets
