@@ -1569,6 +1569,60 @@ def _apply_radio_only_filter(
     return kept, filtered
 
 
+def prune_unused_field_audio(
+    manifest_path: str = "data/field_manifest.csv",
+    audio_dir: str = "data/field_audio",
+    logger: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Physically delete .wav files in audio_dir that are not referenced by manifest_path."""
+    if logger is None:
+        logger = setup_logger("build_field_dataset")
+    if not os.path.exists(manifest_path):
+        raise FileNotFoundError(f"Manifest CSV not found: {manifest_path}")
+    if not os.path.isdir(audio_dir):
+        logger.warning(f"Audio directory not found for pruning: {audio_dir}")
+        return {"kept_count": 0, "deleted_count": 0, "deleted_files": []}
+
+    manifest_dir = os.path.dirname(os.path.abspath(manifest_path))
+    referenced_norm = set()
+    with open(manifest_path, "r", encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            raw_fp = (row.get("audio_filepath") or "").strip()
+            if not raw_fp:
+                continue
+            candidates = [
+                os.path.abspath(raw_fp),
+                os.path.abspath(os.path.join(manifest_dir, raw_fp)),
+                os.path.abspath(os.path.join(audio_dir, os.path.basename(raw_fp))),
+            ]
+            for cand in candidates:
+                referenced_norm.add(os.path.normcase(cand))
+
+    kept_files: List[str] = []
+    deleted_files: List[str] = []
+    for fname in sorted(os.listdir(audio_dir)):
+        if not fname.lower().endswith(".wav"):
+            continue
+        full_path = os.path.abspath(os.path.join(audio_dir, fname))
+        if os.path.normcase(full_path) in referenced_norm:
+            kept_files.append(full_path)
+        else:
+            os.remove(full_path)
+            rel_del = os.path.join(audio_dir, fname).replace("\\", "/")
+            deleted_files.append(rel_del)
+            logger.info(f"  [Pruned unused WAV] {rel_del}")
+
+    logger.info(
+        f"[Prune Audio] '{audio_dir}' 정리 완료: {len(deleted_files)}개 삭제, "
+        f"{len(kept_files)}개 유효 클립 유지."
+    )
+    return {
+        "kept_count": len(kept_files),
+        "deleted_count": len(deleted_files),
+        "deleted_files": deleted_files,
+    }
+
+
 def enrich_manifest_with_ocr(
     manifest_path: str = "data/field_manifest.csv",
     urls_file: Optional[str] = None,
@@ -1583,6 +1637,8 @@ def enrich_manifest_with_ocr(
     min_radio_band_pct: float = 62.0,
     max_high_freq_pct: float = 18.0,
     max_low_freq_pct: float = 10.5,
+    prune_audio: bool = False,
+    audio_dir: str = "data/field_audio",
     ocr_reader: Optional[Any] = None,
     video_fetcher: Optional[Callable[[str, str, int], str]] = None,
     frame_sampler: Optional[Callable[[str, float, float, float], List[Tuple[float, np.ndarray]]]] = None,
@@ -1788,6 +1844,8 @@ def enrich_manifest_with_ocr(
     ]
     _write_field_manifest(manifest_path, manifest_entries)
     _save_sources_metadata(manifest_path, items)
+    if prune_audio:
+        prune_unused_field_audio(manifest_path=manifest_path, audio_dir=audio_dir, logger=logger)
     logger.info(
         f"Manifest updated: {manifest_path} ({len(manifest_entries)} radio clip(s) saved)."
     )
@@ -1873,6 +1931,7 @@ def build_from_urls(
     min_radio_band_pct: float = 62.0,
     max_high_freq_pct: float = 18.0,
     max_low_freq_pct: float = 10.5,
+    prune_audio: bool = False,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
     """Batch-process regular YouTube, Shorts, and Playlist URLs into field WAVs & manifest."""
@@ -2112,6 +2171,8 @@ def build_from_urls(
     ]
     _write_field_manifest(manifest_path, manifest_entries)
     _save_sources_metadata(manifest_path, processed_clips)
+    if prune_audio:
+        prune_unused_field_audio(manifest_path=manifest_path, audio_dir=output_dir, logger=logger)
     logger.info(
         f"Manifest saved: {manifest_path} ({len(manifest_entries)} clip(s))."
     )
@@ -2144,6 +2205,7 @@ def build_field_dataset(
     min_radio_band_pct: float = 62.0,
     max_high_freq_pct: float = 18.0,
     max_low_freq_pct: float = 10.5,
+    prune_audio: bool = False,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
     """Download, trim, optionally OCR / AI-draft-transcribe CSV clips, and build field_manifest.csv."""
@@ -2313,6 +2375,8 @@ def build_field_dataset(
     ]
     _write_field_manifest(manifest_path, manifest_entries)
     _save_sources_metadata(manifest_path, processed_clips)
+    if prune_audio:
+        prune_unused_field_audio(manifest_path=manifest_path, audio_dir=output_dir, logger=logger)
 
     logger.info(
         f"Manifest saved: {manifest_path} ({len(manifest_entries)} clip(s) ready for eval_robustness.py --mode custom)"
@@ -2472,6 +2536,11 @@ def parse_args() -> argparse.Namespace:
         default=10.5,
         help="Maximum <300Hz low-band studio fundamental energy percentage allowed under --filter_radio_only (default: 10.5)",
     )
+    parser.add_argument(
+        "--prune_audio",
+        action="store_true",
+        help="Physically delete unused .wav files in --output_dir not listed in --manifest_path",
+    )
     return parser.parse_args()
 
 
@@ -2495,6 +2564,8 @@ def main() -> None:
                 min_radio_band_pct=args.min_radio_band_pct,
                 max_high_freq_pct=args.max_high_freq_pct,
                 max_low_freq_pct=args.max_low_freq_pct,
+                prune_audio=args.prune_audio,
+                audio_dir=args.output_dir,
                 logger=logger,
             )
             return
@@ -2529,6 +2600,7 @@ def main() -> None:
                 min_radio_band_pct=args.min_radio_band_pct,
                 max_high_freq_pct=args.max_high_freq_pct,
                 max_low_freq_pct=args.max_low_freq_pct,
+                prune_audio=args.prune_audio,
                 logger=logger,
             )
             return
@@ -2563,6 +2635,7 @@ def main() -> None:
                     min_radio_band_pct=args.min_radio_band_pct,
                     max_high_freq_pct=args.max_high_freq_pct,
                     max_low_freq_pct=args.max_low_freq_pct,
+                    prune_audio=args.prune_audio,
                     logger=logger,
                 )
                 return
@@ -2582,6 +2655,16 @@ def main() -> None:
             )
             return
 
+        if args.prune_audio and not (
+            args.ocr_subtitles or args.auto_transcribe or args.filter_radio_only or "--input_csv" in sys.argv
+        ):
+            prune_unused_field_audio(
+                manifest_path=args.manifest_path,
+                audio_dir=args.output_dir,
+                logger=logger,
+            )
+            return
+
         if args.filter_radio_only and os.path.exists(args.manifest_path) and "--input_csv" not in sys.argv:
             enrich_manifest_with_ocr(
                 manifest_path=args.manifest_path,
@@ -2597,6 +2680,8 @@ def main() -> None:
                 min_radio_band_pct=args.min_radio_band_pct,
                 max_high_freq_pct=args.max_high_freq_pct,
                 max_low_freq_pct=args.max_low_freq_pct,
+                prune_audio=args.prune_audio,
+                audio_dir=args.output_dir,
                 logger=logger,
             )
             return
@@ -2624,6 +2709,7 @@ def main() -> None:
             min_radio_band_pct=args.min_radio_band_pct,
             max_high_freq_pct=args.max_high_freq_pct,
             max_low_freq_pct=args.max_low_freq_pct,
+            prune_audio=args.prune_audio,
             logger=logger,
         )
     except RuntimeError as err:

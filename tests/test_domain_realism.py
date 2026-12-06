@@ -32,6 +32,7 @@ from src.build_field_dataset import (
     merge_subtitle_segments,
     parse_subtitle_cues,
     parse_timestamp_seconds,
+    prune_unused_field_audio,
     separate_vocals_with_demucs,
 )
 from src.eval_robustness import load_custom_audio_manifest
@@ -653,6 +654,34 @@ def test_filter_radio_only_and_eval_loader_exclusion(tmp_path):
     loaded = load_custom_audio_manifest(str(manual_csv))
     assert len(loaded) == 1
     assert loaded[0]["text"] == "순수 무전"
+
+
+def test_prune_unused_field_audio(tmp_path):
+    """Verify --prune_audio physically removes unreferenced .wav files while keeping valid ones."""
+    audio_dir = tmp_path / "field_audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    kept_wav = audio_dir / "clip_002.wav"
+    orphan_wav = audio_dir / "clip_006.wav"
+    keep_marker = audio_dir / ".gitkeep"
+
+    for wav_p in (kept_wav, orphan_wav):
+        sf.write(wav_p, np.zeros(1600, dtype=np.float32), 16000, subtype="PCM_16")
+    keep_marker.write_text("", encoding="utf-8")
+
+    manifest = tmp_path / "field_manifest.csv"
+    with open(manifest, "w", encoding="utf-8", newline="") as f:
+        f.write("audio_filepath,text,status\n")
+        f.write(f"{kept_wav},유효 무전,ocr_extracted\n")
+
+    summary = prune_unused_field_audio(
+        manifest_path=str(manifest),
+        audio_dir=str(audio_dir),
+    )
+    assert summary["kept_count"] == 1
+    assert summary["deleted_count"] == 1
+    assert kept_wav.exists()
+    assert not orphan_wav.exists()
+    assert keep_marker.exists()
 
 
 if __name__ == "__main__":
