@@ -140,6 +140,10 @@ def load_custom_audio_manifest(
     dataset_items: List[Dict[str, Any]] = []
 
     for idx, row in enumerate(rows):
+        row_status = str(row.get("status") or "").strip().lower()
+        if row_status == "filtered_studio_speech":
+            continue
+
         path_key = _find_first_key(
             row, ("audio_filepath", "audio_path", "path", "file", "wav_path", "audio")
         )

@@ -1355,13 +1355,16 @@ def _locate_clip_in_videos(
 
     best_score = -1.0
     best_match: Optional[Tuple[str, str, float, float]] = None
+    m = len(clip_ds)
     for track in video_tracks:
         vid_ds = track["audio_ds"]
-        if len(vid_ds) < len(clip_ds):
+        n = len(vid_ds)
+        if n < m:
             continue
         corr = correlate(vid_ds, clip_ds, mode="valid", method="fft")
-        # Normalize against local sliding window RMS for fair comparison across videos
-        win_sq = np.convolve(vid_ds ** 2, np.ones(len(clip_ds), dtype=np.float64), mode="valid")
+        # Normalize against local sliding window energy in O(N) via cumulative sum
+        cs_sq = np.concatenate(([0.0], np.cumsum(vid_ds ** 2)))
+        win_sq = cs_sq[m:] - cs_sq[: n - m + 1]
         denom = clip_norm * np.sqrt(np.maximum(win_sq, 1e-9))
         norm_corr = corr / denom
         best_idx = int(np.argmax(norm_corr))
@@ -1377,22 +1380,216 @@ def _locate_clip_in_videos(
     return best_match
 
 
+_NEWS_REPORTER_KEYWORDS: Tuple[str, ...] = (
+    "전해졌습니다",
+    "밝혔습니다",
+    "보도입니다",
+    "기자입니다",
+    "단독보도",
+    "단독 보도",
+    "단독입수",
+    "단독 입수",
+    "기자의",
+    "뉴스",
+    "앵커",
+    "알립니다",
+    "전해 드렸",
+    "전해드렸",
+    "입수했습니다",
+    "구조됐습니다",
+    "발견됐습니다",
+    "주장합니다",
+    "나섰습니다",
+    "이어졌습니다",
+    "묻어납니다",
+    "드러납니다",
+    "드러나 있습니다",
+    "담겼습니다",
+    "제기하고 있습니다",
+    "못하고 있습니다",
+)
+
+
+def analyze_radio_spectral_profile(
+    wav_path: str,
+    n_fft: int = 1024,
+) -> Dict[str, float]:
+    """Compute Welch PSD band ratios for radio vs studio speech classification."""
+    from scipy.signal import welch
+
+    wav, sr = sf.read(wav_path, dtype="float32")
+    if wav.ndim > 1:
+        wav = np.mean(wav, axis=1)
+    audio = np.asarray(wav, dtype=np.float32).flatten()
+    if len(audio) < n_fft:
+        audio = np.pad(audio, (0, n_fft - len(audio)), mode="constant")
+
+    freqs, psd = welch(audio, fs=sr, nperseg=min(n_fft, len(audio)))
+    psd = np.maximum(psd, 1e-18)
+    total_power = float(np.sum(psd)) + 1e-18
+
+    band_300_2500_pct = float(np.sum(psd[(freqs >= 300.0) & (freqs <= 2500.0)]) / total_power * 100.0)
+    high_freq_3000_pct = float(np.sum(psd[freqs >= 3000.0]) / total_power * 100.0)
+    low_freq_300_pct = float(np.sum(psd[freqs < 300.0]) / total_power * 100.0)
+    return {
+        "band_300_2500_pct": band_300_2500_pct,
+        "high_freq_3000_pct": high_freq_3000_pct,
+        "low_freq_300_pct": low_freq_300_pct,
+    }
+
+
+def classify_radio_clip(
+    wav_path: str,
+    text: str = "",
+    min_radio_band_pct: float = 62.0,
+    max_high_freq_pct: float = 18.0,
+    max_low_freq_pct: float = 10.5,
+    news_keywords: Tuple[str, ...] = _NEWS_REPORTER_KEYWORDS,
+) -> Dict[str, Any]:
+    """Classify whether a clip is narrowband radio/field speech vs studio/reporter wideband speech."""
+    reasons: List[str] = []
+    norm_text = re.sub(r"\s+", " ", str(text or "")).strip()
+    low_text = norm_text.lower()
+
+    matched_kw = [kw for kw in news_keywords if kw.lower() in low_text]
+    if matched_kw:
+        reasons.append(f"news_text:{matched_kw[0]}")
+
+    metrics = {
+        "band_300_2500_pct": 0.0,
+        "high_freq_3000_pct": 0.0,
+        "low_freq_300_pct": 0.0,
+    }
+    if wav_path and os.path.exists(wav_path):
+        metrics = analyze_radio_spectral_profile(wav_path)
+        if metrics["high_freq_3000_pct"] > max_high_freq_pct:
+            reasons.append(
+                f"high_freq>={max_high_freq_pct:.1f}%({metrics['high_freq_3000_pct']:.1f}%)"
+            )
+        if metrics["band_300_2500_pct"] < min_radio_band_pct:
+            reasons.append(
+                f"radio_band<{min_radio_band_pct:.1f}%({metrics['band_300_2500_pct']:.1f}%)"
+            )
+        if metrics["low_freq_300_pct"] > max_low_freq_pct:
+            reasons.append(
+                f"studio_low_band>{max_low_freq_pct:.1f}%({metrics['low_freq_300_pct']:.1f}%)"
+            )
+
+    return {
+        "is_radio": len(reasons) == 0,
+        "reason": ";".join(reasons),
+        **metrics,
+    }
+
+
+def _write_filtered_audit_csv(
+    manifest_path: str,
+    filtered_items: List[Dict[str, Any]],
+) -> Optional[str]:
+    """Write excluded studio/news clips into companion <stem>.filtered_studio.csv for auditing."""
+    if not filtered_items:
+        return None
+    audit_path = f"{os.path.splitext(manifest_path)[0]}.filtered_studio.csv"
+    os.makedirs(os.path.dirname(os.path.abspath(audit_path)), exist_ok=True)
+    fieldnames = [
+        "audio_filepath",
+        "text",
+        "status",
+        "filter_reason",
+        "band_300_2500_pct",
+        "high_freq_3000_pct",
+        "low_freq_300_pct",
+    ]
+    with open(audit_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for item in filtered_items:
+            writer.writerow({
+                "audio_filepath": item.get("rel_wav_path") or item.get("audio_filepath", ""),
+                "text": item.get("text", ""),
+                "status": item.get("status", "filtered_studio_speech"),
+                "filter_reason": item.get("filter_reason", ""),
+                "band_300_2500_pct": f"{float(item.get('band_300_2500_pct', 0.0)):.2f}",
+                "high_freq_3000_pct": f"{float(item.get('high_freq_3000_pct', 0.0)):.2f}",
+                "low_freq_300_pct": f"{float(item.get('low_freq_300_pct', 0.0)):.2f}",
+            })
+    return audit_path
+
+
+def _apply_radio_only_filter(
+    items: List[Dict[str, Any]],
+    manifest_path: Optional[str] = None,
+    min_radio_band_pct: float = 62.0,
+    max_high_freq_pct: float = 18.0,
+    max_low_freq_pct: float = 10.5,
+    logger: Optional[Any] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Classify each clip via PSD + news cues; exclude filtered_studio_speech from eval manifest."""
+    kept: List[Dict[str, Any]] = []
+    filtered: List[Dict[str, Any]] = []
+
+    for item in items:
+        wav_path = str(item.get("wav_path") or item.get("audio_filepath") or "")
+        text = str(item.get("text") or "")
+        res = classify_radio_clip(
+            wav_path=wav_path,
+            text=text,
+            min_radio_band_pct=min_radio_band_pct,
+            max_high_freq_pct=max_high_freq_pct,
+            max_low_freq_pct=max_low_freq_pct,
+        )
+        item["band_300_2500_pct"] = res["band_300_2500_pct"]
+        item["high_freq_3000_pct"] = res["high_freq_3000_pct"]
+        item["low_freq_300_pct"] = res["low_freq_300_pct"]
+
+        if res["is_radio"] and str(item.get("status") or "") != "filtered_studio_speech":
+            kept.append(item)
+        else:
+            item["status"] = "filtered_studio_speech"
+            item["filter_reason"] = res["reason"] or "filtered_studio_speech"
+            filtered.append(item)
+            if logger:
+                rel = item.get("rel_wav_path") or item.get("audio_filepath")
+                logger.info(
+                    f"  [filtered_studio_speech] {rel} | reason={item['filter_reason']} "
+                    f"(300-2.5k={res['band_300_2500_pct']:.1f}%, >=3k={res['high_freq_3000_pct']:.1f}%, <300={res['low_freq_300_pct']:.1f}%)"
+                )
+
+    if manifest_path and filtered:
+        audit_path = _write_filtered_audit_csv(manifest_path, filtered)
+        if logger and audit_path:
+            logger.info(
+                f"[Filter Audit] 제외된 스튜디오/기자 멘트 {len(filtered)}건 감사 로그 저장: {audit_path}"
+            )
+    if logger:
+        logger.info(
+            f"[Radio Filter] 전체 {len(items)}개 중 {len(filtered)}개 제외(filtered_studio_speech), "
+            f"순수 무전/전장 클립 {len(kept)}개 유지."
+        )
+    return kept, filtered
+
+
 def enrich_manifest_with_ocr(
     manifest_path: str = "data/field_manifest.csv",
     urls_file: Optional[str] = None,
     input_csv: Optional[str] = None,
     video_cache_dir: str = "data/video_cache",
+    ocr_subtitles: bool = True,
     ocr_interval: float = 0.7,
     ocr_crop_top: float = 0.55,
     ocr_crop_bottom: float = 0.92,
     overwrite_all: bool = False,
+    filter_radio_only: bool = False,
+    min_radio_band_pct: float = 62.0,
+    max_high_freq_pct: float = 18.0,
+    max_low_freq_pct: float = 10.5,
     ocr_reader: Optional[Any] = None,
     video_fetcher: Optional[Callable[[str, str, int], str]] = None,
     frame_sampler: Optional[Callable[[str, float, float, float], List[Tuple[float, np.ndarray]]]] = None,
     playlist_expander: Optional[Callable[[str], List[str]]] = None,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
-    """Enrich an existing field_manifest.csv by running screen-subtitle OCR on target clips."""
+    """Enrich/filter existing field_manifest.csv via screen-subtitle OCR and/or radio PSD filtering."""
     if logger is None:
         logger = setup_logger("build_field_dataset")
     if not os.path.exists(manifest_path):
@@ -1413,7 +1610,7 @@ def enrich_manifest_with_ocr(
         logger.warning(f"No rows found in manifest: {manifest_path}")
         return []
 
-    if ocr_reader is None:
+    if ocr_subtitles and ocr_reader is None:
         ok, err_msg = check_ocr_dependencies()
         if not ok:
             raise RuntimeError(err_msg)
@@ -1421,12 +1618,14 @@ def enrich_manifest_with_ocr(
 
     sources_meta = _load_sources_metadata(manifest_path)
 
-    # Secondary lookup from input_csv by positional clip index (clip_001 -> row 0) if available
+    # Secondary lookup from input_csv by positional clip index (when --urls_file is not used)
     csv_rows_lookup: Dict[int, Dict[str, str]] = {}
-    if input_csv and os.path.exists(input_csv):
+    if not urls_file and input_csv and os.path.exists(input_csv):
         try:
             for c_idx, c_row in enumerate(load_clips_csv(input_csv), start=1):
-                csv_rows_lookup[c_idx] = c_row
+                c_url = str(c_row.get("url") or "").strip()
+                if c_url and not _is_placeholder_url(c_url):
+                    csv_rows_lookup[c_idx] = c_row
         except Exception:
             pass
 
@@ -1460,8 +1659,23 @@ def enrich_manifest_with_ocr(
             "text": row["text"],
             "status": row["status"],
         }
-        is_target = overwrite_all or (
-            item["status"] not in ("subtitle_ok", "manual_ok") or not item["text"]
+        # Pre-check studio/reporter filter before expensive video downloads/OCR
+        if filter_radio_only:
+            pre_res = classify_radio_clip(
+                wav_path=rel_path,
+                text=row["text"],
+                min_radio_band_pct=min_radio_band_pct,
+                max_high_freq_pct=max_high_freq_pct,
+                max_low_freq_pct=max_low_freq_pct,
+            )
+            if not pre_res["is_radio"]:
+                item["status"] = "filtered_studio_speech"
+                item["filter_reason"] = pre_res["reason"]
+
+        is_target = (
+            ocr_subtitles
+            and item["status"] != "filtered_studio_speech"
+            and (overwrite_all or item["status"] not in ("subtitle_ok", "manual_ok") or not item["text"])
         )
 
         meta = sources_meta.get(rel_path)
@@ -1540,16 +1754,29 @@ def enrich_manifest_with_ocr(
                         item["start"] = m_start
                         item["end"] = m_end
 
-    updated_count = _apply_ocr_subtitles(
-        items=items,
-        ocr_reader=ocr_reader,
-        interval_sec=ocr_interval,
-        crop_top_ratio=ocr_crop_top,
-        crop_bottom_ratio=ocr_crop_bottom,
-        overwrite_all=overwrite_all,
-        frame_sampler=frame_sampler,
-        logger=logger,
-    )
+    if ocr_subtitles:
+        ocr_candidates = [it for it in items if it.get("status") != "filtered_studio_speech"]
+        _apply_ocr_subtitles(
+            items=ocr_candidates,
+            ocr_reader=ocr_reader,
+            interval_sec=ocr_interval,
+            crop_top_ratio=ocr_crop_top,
+            crop_bottom_ratio=ocr_crop_bottom,
+            overwrite_all=overwrite_all,
+            frame_sampler=frame_sampler,
+            logger=logger,
+        )
+
+    final_items = items
+    if filter_radio_only:
+        final_items, _ = _apply_radio_only_filter(
+            items=items,
+            manifest_path=manifest_path,
+            min_radio_band_pct=min_radio_band_pct,
+            max_high_freq_pct=max_high_freq_pct,
+            max_low_freq_pct=max_low_freq_pct,
+            logger=logger,
+        )
 
     manifest_entries = [
         {
@@ -1557,13 +1784,12 @@ def enrich_manifest_with_ocr(
             "text": item["text"],
             "status": item["status"],
         }
-        for item in items
+        for item in final_items
     ]
     _write_field_manifest(manifest_path, manifest_entries)
     _save_sources_metadata(manifest_path, items)
     logger.info(
-        f"Manifest enriched with OCR: {manifest_path} "
-        f"({updated_count} clip(s) updated to status='ocr_extracted')."
+        f"Manifest updated: {manifest_path} ({len(manifest_entries)} radio clip(s) saved)."
     )
     return manifest_entries
 
@@ -1643,6 +1869,10 @@ def build_from_urls(
     ocr_reader: Optional[Any] = None,
     video_fetcher: Optional[Callable[[str, str, int], str]] = None,
     frame_sampler: Optional[Callable[[str, float, float, float], List[Tuple[float, np.ndarray]]]] = None,
+    filter_radio_only: bool = False,
+    min_radio_band_pct: float = 62.0,
+    max_high_freq_pct: float = 18.0,
+    max_low_freq_pct: float = 10.5,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
     """Batch-process regular YouTube, Shorts, and Playlist URLs into field WAVs & manifest."""
@@ -1861,13 +2091,24 @@ def build_from_urls(
             if not item["text"]:
                 item["status"] = "needs_manual_text"
 
+    final_clips = processed_clips
+    if filter_radio_only:
+        final_clips, _ = _apply_radio_only_filter(
+            items=processed_clips,
+            manifest_path=manifest_path,
+            min_radio_band_pct=min_radio_band_pct,
+            max_high_freq_pct=max_high_freq_pct,
+            max_low_freq_pct=max_low_freq_pct,
+            logger=logger,
+        )
+
     manifest_entries = [
         {
             "audio_filepath": item["rel_wav_path"],
             "text": item["text"],
             "status": item["status"],
         }
-        for item in processed_clips
+        for item in final_clips
     ]
     _write_field_manifest(manifest_path, manifest_entries)
     _save_sources_metadata(manifest_path, processed_clips)
@@ -1899,6 +2140,10 @@ def build_field_dataset(
     ocr_overwrite_all: bool = False,
     ocr_reader: Optional[Any] = None,
     frame_sampler: Optional[Callable[[str, float, float, float], List[Tuple[float, np.ndarray]]]] = None,
+    filter_radio_only: bool = False,
+    min_radio_band_pct: float = 62.0,
+    max_high_freq_pct: float = 18.0,
+    max_low_freq_pct: float = 10.5,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
     """Download, trim, optionally OCR / AI-draft-transcribe CSV clips, and build field_manifest.csv."""
@@ -2047,14 +2292,24 @@ def build_field_dataset(
                 f"실행하면 오디오 재다운로드 없이 '{manifest_path}'가 갱신됩니다."
             )
 
+    final_clips = [item for item in processed_clips if item["text"]]
+    if filter_radio_only:
+        final_clips, _ = _apply_radio_only_filter(
+            items=final_clips,
+            manifest_path=manifest_path,
+            min_radio_band_pct=min_radio_band_pct,
+            max_high_freq_pct=max_high_freq_pct,
+            max_low_freq_pct=max_low_freq_pct,
+            logger=logger,
+        )
+
     manifest_entries = [
         {
             "audio_filepath": item["rel_wav_path"],
             "text": item["text"],
             "status": item["status"],
         }
-        for item in processed_clips
-        if item["text"]
+        for item in final_clips
     ]
     _write_field_manifest(manifest_path, manifest_entries)
     _save_sources_metadata(manifest_path, processed_clips)
@@ -2163,7 +2418,7 @@ def parse_args() -> argparse.Namespace:
         "--enrich_manifest",
         type=str,
         default=None,
-        help="Existing field_manifest.csv path to enrich with screen-subtitle OCR",
+        help="Existing field_manifest.csv path to enrich/filter with screen OCR and/or --filter_radio_only",
     )
     parser.add_argument(
         "--video_cache_dir",
@@ -2194,6 +2449,29 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Run OCR on all rows (including existing subtitle_ok/manual_ok) during enrichment/build",
     )
+    parser.add_argument(
+        "--filter_radio_only",
+        action="store_true",
+        help="Filter out clean/wideband studio news/anchor clips via Welch PSD and news cues (status='filtered_studio_speech')",
+    )
+    parser.add_argument(
+        "--min_radio_band_pct",
+        type=float,
+        default=62.0,
+        help="Minimum 300~2500Hz energy percentage required to keep a clip under --filter_radio_only (default: 62.0)",
+    )
+    parser.add_argument(
+        "--max_high_freq_pct",
+        type=float,
+        default=18.0,
+        help="Maximum >=3000Hz energy percentage allowed under --filter_radio_only (default: 18.0)",
+    )
+    parser.add_argument(
+        "--max_low_freq_pct",
+        type=float,
+        default=10.5,
+        help="Maximum <300Hz low-band studio fundamental energy percentage allowed under --filter_radio_only (default: 10.5)",
+    )
     return parser.parse_args()
 
 
@@ -2202,15 +2480,21 @@ def main() -> None:
     logger = setup_logger("build_field_dataset")
     try:
         if args.enrich_manifest:
+            run_ocr = bool(args.ocr_subtitles or not args.filter_radio_only)
             enrich_manifest_with_ocr(
                 manifest_path=args.enrich_manifest,
                 urls_file=args.urls_file,
                 input_csv=args.input_csv,
                 video_cache_dir=args.video_cache_dir,
+                ocr_subtitles=run_ocr,
                 ocr_interval=args.ocr_interval,
                 ocr_crop_top=args.ocr_crop_top,
                 ocr_crop_bottom=args.ocr_crop_bottom,
                 overwrite_all=args.ocr_overwrite_all,
+                filter_radio_only=args.filter_radio_only,
+                min_radio_band_pct=args.min_radio_band_pct,
+                max_high_freq_pct=args.max_high_freq_pct,
+                max_low_freq_pct=args.max_low_freq_pct,
                 logger=logger,
             )
             return
@@ -2241,6 +2525,10 @@ def main() -> None:
                 ocr_crop_top=args.ocr_crop_top,
                 ocr_crop_bottom=args.ocr_crop_bottom,
                 ocr_overwrite_all=args.ocr_overwrite_all,
+                filter_radio_only=args.filter_radio_only,
+                min_radio_band_pct=args.min_radio_band_pct,
+                max_high_freq_pct=args.max_high_freq_pct,
+                max_low_freq_pct=args.max_low_freq_pct,
                 logger=logger,
             )
             return
@@ -2271,6 +2559,10 @@ def main() -> None:
                     ocr_crop_top=args.ocr_crop_top,
                     ocr_crop_bottom=args.ocr_crop_bottom,
                     ocr_overwrite_all=args.ocr_overwrite_all,
+                    filter_radio_only=args.filter_radio_only,
+                    min_radio_band_pct=args.min_radio_band_pct,
+                    max_high_freq_pct=args.max_high_freq_pct,
+                    max_low_freq_pct=args.max_low_freq_pct,
                     logger=logger,
                 )
                 return
@@ -2287,6 +2579,25 @@ def main() -> None:
             logger.info(
                 f"다음 단계: '{args.input_csv}'의 후보 구간({len(added)}건)을 확인한 뒤 "
                 f"`python src/build_field_dataset.py --input_csv {args.input_csv} --skip_existing`를 실행하세요."
+            )
+            return
+
+        if args.filter_radio_only and os.path.exists(args.manifest_path) and "--input_csv" not in sys.argv:
+            enrich_manifest_with_ocr(
+                manifest_path=args.manifest_path,
+                urls_file=args.urls_file,
+                input_csv=args.input_csv,
+                video_cache_dir=args.video_cache_dir,
+                ocr_subtitles=args.ocr_subtitles,
+                ocr_interval=args.ocr_interval,
+                ocr_crop_top=args.ocr_crop_top,
+                ocr_crop_bottom=args.ocr_crop_bottom,
+                overwrite_all=args.ocr_overwrite_all,
+                filter_radio_only=True,
+                min_radio_band_pct=args.min_radio_band_pct,
+                max_high_freq_pct=args.max_high_freq_pct,
+                max_low_freq_pct=args.max_low_freq_pct,
+                logger=logger,
             )
             return
 
@@ -2309,6 +2620,10 @@ def main() -> None:
             ocr_crop_top=args.ocr_crop_top,
             ocr_crop_bottom=args.ocr_crop_bottom,
             ocr_overwrite_all=args.ocr_overwrite_all,
+            filter_radio_only=args.filter_radio_only,
+            min_radio_band_pct=args.min_radio_band_pct,
+            max_high_freq_pct=args.max_high_freq_pct,
+            max_low_freq_pct=args.max_low_freq_pct,
             logger=logger,
         )
     except RuntimeError as err:

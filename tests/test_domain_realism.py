@@ -18,6 +18,7 @@ from unittest.mock import patch
 from src.build_field_dataset import (
     build_field_dataset,
     build_from_urls,
+    classify_radio_clip,
     crop_subtitle_region,
     detect_speech_segments,
     enrich_manifest_with_ocr,
@@ -579,6 +580,79 @@ def test_ocr_subtitle_extraction_priority_and_enrich_manifest(tmp_path):
     assert enriched[1]["text"] == "본부 여기는 알파원"
     assert enriched[2]["status"] == "ocr_extracted"
     assert enriched[2]["text"] == "지원 사격 요청"
+
+
+def test_filter_radio_only_and_eval_loader_exclusion(tmp_path):
+    """Verify --filter_radio_only excludes wideband studio / news-reporter clips cleanly."""
+    sr = 16000
+    t = np.linspace(0, 2.0, 2 * sr, endpoint=False)
+
+    # 1. Pure radio narrowband speech (energy concentrated in 300~2500Hz)
+    radio_wav = tmp_path / "radio_001.wav"
+    sf.write(
+        radio_wav,
+        (0.2 * np.sin(2 * np.pi * 1000.0 * t) + 0.1 * np.sin(2 * np.pi * 1800.0 * t)).astype(np.float32),
+        sr,
+        subtype="PCM_16",
+    )
+
+    # 2. Clean studio wideband speech (high energy >=3000Hz + low <300Hz fundamental)
+    studio_wav = tmp_path / "studio_002.wav"
+    sf.write(
+        studio_wav,
+        (0.2 * np.sin(2 * np.pi * 180.0 * t) + 0.35 * np.sin(2 * np.pi * 4200.0 * t)).astype(np.float32),
+        sr,
+        subtype="PCM_16",
+    )
+
+    # 3. Narrowband audio but with news-reporting ending in text
+    news_text_wav = tmp_path / "news_003.wav"
+    sf.write(
+        news_text_wav,
+        (0.2 * np.sin(2 * np.pi * 1200.0 * t)).astype(np.float32),
+        sr,
+        subtype="PCM_16",
+    )
+
+    res_radio = classify_radio_clip(str(radio_wav), "마스터 여기는 브라보 투 지원 요청")
+    res_studio = classify_radio_clip(str(studio_wav), "오늘 현장에서 발표했습니다")
+    res_news = classify_radio_clip(str(news_text_wav), "당시 긴박했던 상황이 전해졌습니다")
+
+    assert res_radio["is_radio"] is True
+    assert res_studio["is_radio"] is False
+    assert "high_freq" in res_studio["reason"] or "studio_low_band" in res_studio["reason"]
+    assert res_news["is_radio"] is False
+    assert "news_text" in res_news["reason"]
+
+    manifest_csv = tmp_path / "manifest.csv"
+    with open(manifest_csv, "w", encoding="utf-8", newline="") as f:
+        f.write("audio_filepath,text,status\n")
+        f.write(f"{radio_wav},마스터 여기는 브라보 투 지원 요청,subtitle_ok\n")
+        f.write(f"{studio_wav},스튜디오 멘트,subtitle_ok\n")
+        f.write(f"{news_text_wav},당시 상황이 전해졌습니다,subtitle_ok\n")
+
+    filtered_entries = enrich_manifest_with_ocr(
+        manifest_path=str(manifest_csv),
+        ocr_subtitles=False,
+        filter_radio_only=True,
+    )
+    assert len(filtered_entries) == 1
+    assert filtered_entries[0]["audio_filepath"] == str(radio_wav).replace("\\", "/")
+
+    audit_csv = tmp_path / "manifest.filtered_studio.csv"
+    assert audit_csv.exists()
+    audit_text = audit_csv.read_text(encoding="utf-8")
+    assert "filtered_studio_speech" in audit_text
+
+    # Also verify load_custom_audio_manifest skips any manually retained filtered_studio_speech row
+    manual_csv = tmp_path / "manual_mixed.csv"
+    with open(manual_csv, "w", encoding="utf-8", newline="") as f:
+        f.write("audio_filepath,text,status\n")
+        f.write(f"{radio_wav},순수 무전,subtitle_ok\n")
+        f.write(f"{studio_wav},스튜디오 멘트,filtered_studio_speech\n")
+    loaded = load_custom_audio_manifest(str(manual_csv))
+    assert len(loaded) == 1
+    assert loaded[0]["text"] == "순수 무전"
 
 
 if __name__ == "__main__":
