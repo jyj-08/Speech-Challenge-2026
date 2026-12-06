@@ -29,13 +29,15 @@ Speech-Challenge-2026/
 │   ├── train.py                # 엔드투엔드 학습/평가 파이프라인 및 Config 연동 메인 진입점
 │   ├── eval_metrics.py         # 독립 평가 스크립트 (WER, CER, Normalized CER 산출)
 │   ├── eval_robustness.py      # SNR 단계별 곡선 및 커스텀 전장 오디오 강건성 교차 평가
-│   ├── build_field_dataset.py  # 유튜브(영상/쇼츠/재생목록) 추출, Demucs BGM 제거, VAD 분할 & AI 초안 전사
+│   ├── build_field_dataset.py  # 유튜브(영상/쇼츠/재생목록) 추출, Demucs BGM 제거, VAD 분할, 화면 OCR & 무전 필터링
 │   ├── analyze_domain_realism.py # Clean vs 합성 노이즈 vs 실제 전장 PSD/Mel 유사도 정량 분석 & 시각화
 │   └── utils.py                # 재현성을 위한 시드 고정, 로깅 설정, YAML 파서
 │
 ├── tests/                      # 단위 테스트 (Unit Tests)
 │   ├── __init__.py
-│   └── test_preprocess.py     # 전처리 및 열화 텐서 차원 정합성 검증 테스트
+│   ├── test_preprocess.py      # 전처리 및 열화 텐서 차원 정합성 검증 테스트
+│   ├── test_qwen3_dtype.py     # Qwen3-ASR PEFT 혼합 정밀도(dtype) 정합성 테스트
+│   └── test_domain_realism.py  # 전장 매니페스트 빌더(OCR/무전 필터) 및 도메인 유사도 분석 테스트
 │
 ├── requirements.txt            # 프로젝트 의존성 패키지 목록
 ├── .gitignore                  # 대용량 데이터, 모델 체크포인트, 캐시 파일 제외
@@ -114,22 +116,26 @@ Google Colab 환경에서 GPU 가속기를 활용하여 손쉽게 학습 파이�
 
 ### 6. 실제 전장 테스트셋 구축 및 도메인 유사도 검증 (`build_field_dataset.py`, `analyze_domain_realism.py`)
 ```bash
-# 1) data/urls.txt(일반 영상/쇼츠/재생목록 URL)에서 BGM 제거 + 에너지 분할 + AI 초안 전사 일괄 생성
+# 1) data/urls.txt(일반 영상/쇼츠/재생목록 URL)에서 BGM 제거 + 에너지 분할 + 화면 OCR + 무전 대역 필터링
 python src/build_field_dataset.py \
     --urls_file data/urls.txt \
     --auto_segment \
     --remove_bgm \
-    --auto_transcribe
+    --ocr_subtitles \
+    --filter_radio_only
 
-# 2) 단일 재생목록 URL에서 자막 추출 또는 오디오 기반 분할·BGM 제거·초안 전사
+# 2) 기존 field_manifest.csv에서 스튜디오·기자 멘트 제외(--filter_radio_only) 및 화면 하단 자막 OCR 보완
 python src/build_field_dataset.py \
-    --extract_from_url "https://www.youtube.com/playlist?list=PLAYLIST_ID" \
-    --auto_segment \
-    --remove_bgm \
-    --auto_transcribe
+    --enrich_manifest data/field_manifest.csv \
+    --urls_file data/urls.txt \
+    --filter_radio_only \
+    --ocr_subtitles
 
 # 3) Clean vs 합성 전장 노이즈 vs 실제 전장 오디오 간 PSD / Mel 스펙트럼 유사도 정량 분석
-python src/analyze_domain_realism.py --field_manifest data/field_manifest.csv --split "test[:50]"
+python src/analyze_domain_realism.py \
+    --field_manifest data/field_manifest.csv \
+    --report_path checkpoints/domain_realism_report.json \
+    --plot_path checkpoints/domain_realism_comparison.png
 
 # 4) 실제 전장 테스트셋 기준 Baseline vs QLoRA 모델 성능 비교
 python src/eval_robustness.py \
