@@ -216,6 +216,7 @@ def run_pipeline(
     lora_target_modules: Optional[List[str]] = None,
     lora_dropout: float = 0.05,
     lora_bias: str = "none",
+    init_adapter_dir: Optional[str] = None,
     eval_metric: str = "wer",
     max_new_tokens: int = 256,
     logger: Optional[Any] = None,
@@ -363,10 +364,16 @@ def run_pipeline(
     if lora_target_modules is None:
         lora_target_modules = ["q_proj", "v_proj"]
 
-    logger.info(
-        f"\n--- [Step 3] {'QLoRA' if use_4bit else 'LoRA'} Setup "
-        f"(r={lora_r}, alpha={lora_alpha}, targets={lora_target_modules}, dropout={lora_dropout}) ---"
-    )
+    if init_adapter_dir:
+        logger.info(
+            f"\n--- [Step 3] {'QLoRA' if use_4bit else 'LoRA'} Continual Setup "
+            f"(loading existing adapter weights from: {init_adapter_dir}) ---"
+        )
+    else:
+        logger.info(
+            f"\n--- [Step 3] {'QLoRA' if use_4bit else 'LoRA'} Setup "
+            f"(r={lora_r}, alpha={lora_alpha}, targets={lora_target_modules}, dropout={lora_dropout}) ---"
+        )
     peft_model = setup_lora_model(
         model=model,
         r=lora_r,
@@ -379,6 +386,7 @@ def run_pipeline(
         model_family=effective_family,
         use_4bit=use_4bit,
         gradient_checkpointing=gradient_checkpointing,
+        init_adapter_dir=init_adapter_dir,
     )
 
     # 7. Model Fine-Tuning
@@ -611,6 +619,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="LoRA bias mode (none, all, lora_only)",
     )
+    parser.add_argument(
+        "--init_adapter_dir",
+        type=str,
+        default=None,
+        help="Path to existing LoRA adapter checkpoint to initialize weights for continual fine-tuning (fresh optimizer/step state)",
+    )
     return parser.parse_args()
 
 
@@ -684,6 +698,11 @@ if __name__ == "__main__":
     lora_target_modules = cli_args.lora_target_modules or lora_cfg.get("target_modules", ["q_proj", "v_proj"])
     lora_dropout = cli_args.lora_dropout if cli_args.lora_dropout is not None else lora_cfg.get("lora_dropout", 0.05)
     lora_bias = cli_args.lora_bias or lora_cfg.get("bias", "none")
+    init_adapter_dir = (
+        cli_args.init_adapter_dir
+        if cli_args.init_adapter_dir is not None
+        else train_cfg.get("init_adapter_dir", None)
+    )
 
     eval_metric = eval_cfg.get("metric", "wer")
     normalize_text = eval_cfg.get("normalize_text", True)
@@ -731,6 +750,7 @@ if __name__ == "__main__":
         lora_target_modules=lora_target_modules,
         lora_dropout=lora_dropout,
         lora_bias=lora_bias,
+        init_adapter_dir=init_adapter_dir,
         eval_metric=eval_metric,
         max_new_tokens=max_new_tokens,
         logger=logger,

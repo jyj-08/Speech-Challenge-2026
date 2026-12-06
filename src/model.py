@@ -4,6 +4,7 @@ Supports both encoder-decoder Whisper models and Speech-LLM Qwen3-ASR models
 (including 4-bit NF4 QLoRA via bitsandbytes for Colab T4 16GB VRAM compatibility).
 """
 
+import os
 from typing import Any, List, Optional, Tuple, Union
 import torch
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
@@ -336,8 +337,13 @@ def setup_lora_model(
     model_family: Optional[str] = None,
     use_4bit: bool = False,
     gradient_checkpointing: bool = False,
+    init_adapter_dir: Optional[str] = None,
 ) -> PeftModel:
-    """Wrap ASR model (Whisper or Qwen3-ASR) with LoRA or 4-bit QLoRA via PEFT."""
+    """Wrap ASR model (Whisper or Qwen3-ASR) with LoRA/QLoRA or resume from an existing adapter.
+
+    When `init_adapter_dir` is provided, loads pre-trained LoRA adapter weights via
+    `PeftModel.from_pretrained(..., is_trainable=True)` instead of initializing random weights.
+    """
     if target_modules is None:
         target_modules = ["q_proj", "v_proj"]
 
@@ -365,24 +371,37 @@ def setup_lora_model(
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
 
-    print(
-        f"Configuring {'QLoRA' if is_quantized else 'LoRA'} "
-        f"(family={'qwen3_asr' if is_qwen3 else 'whisper'}, r={r}, lora_alpha={lora_alpha}, "
-        f"target_modules={target_modules}, dropout={lora_dropout})..."
-    )
+    if init_adapter_dir:
+        if not os.path.exists(init_adapter_dir):
+            raise FileNotFoundError(
+                f"Initial LoRA adapter directory not found: {init_adapter_dir}"
+            )
+        print(
+            f"Loading existing {'QLoRA' if is_quantized else 'LoRA'} adapter weights "
+            f"for continual fine-tuning from: {init_adapter_dir}"
+        )
+        peft_model = PeftModel.from_pretrained(model, init_adapter_dir, is_trainable=True)
+        if gradient_checkpointing and is_qwen3 and hasattr(peft_model, "config"):
+            peft_model.config.use_cache = False
+    else:
+        print(
+            f"Configuring {'QLoRA' if is_quantized else 'LoRA'} "
+            f"(family={'qwen3_asr' if is_qwen3 else 'whisper'}, r={r}, lora_alpha={lora_alpha}, "
+            f"target_modules={target_modules}, dropout={lora_dropout})..."
+        )
 
-    lora_kwargs = dict(
-        r=r,
-        lora_alpha=lora_alpha,
-        target_modules=target_modules,
-        lora_dropout=lora_dropout,
-        bias=bias,
-    )
-    if is_qwen3:
-        lora_kwargs["task_type"] = "CAUSAL_LM"
+        lora_kwargs = dict(
+            r=r,
+            lora_alpha=lora_alpha,
+            target_modules=target_modules,
+            lora_dropout=lora_dropout,
+            bias=bias,
+        )
+        if is_qwen3:
+            lora_kwargs["task_type"] = "CAUSAL_LM"
 
-    lora_config = LoraConfig(**lora_kwargs)
-    peft_model = get_peft_model(model, lora_config)
+        lora_config = LoraConfig(**lora_kwargs)
+        peft_model = get_peft_model(model, lora_config)
 
     if not is_qwen3:
         configure_whisper_language(peft_model, language=language, task=task)

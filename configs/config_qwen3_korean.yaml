@@ -43,6 +43,7 @@ lora:
 
 training:
   output_dir: "./checkpoints/tactical_qwen3_korean"
+  init_adapter_dir: null # Optional: set to an existing LoRA adapter path for continual/curriculum fine-tuning
   num_train_epochs: 2
   per_device_train_batch_size: 2
   gradient_accumulation_steps: 8 # Effective batch size = 16
