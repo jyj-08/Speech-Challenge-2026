@@ -17,8 +17,11 @@ from unittest.mock import patch
 
 from src.build_field_dataset import (
     build_field_dataset,
+    build_from_urls,
+    detect_speech_segments,
     extract_candidates_from_url,
     load_clips_csv,
+    load_urls_file,
     merge_subtitle_segments,
     parse_subtitle_cues,
     parse_timestamp_seconds,
@@ -222,6 +225,120 @@ def test_auto_transcribe_fills_empty_text_in_csv_and_manifest(tmp_path):
 
     updated_input = load_clips_csv(str(input_csv))
     assert updated_input[1]["text"] == "인공지능 초안 전사 텍스트"
+
+
+def _make_silence_plus_sine_fixture(sr: int = 16000) -> np.ndarray:
+    """Build synthetic waveform:
+      [0..2s]   silence
+      [2..3s]   1.0s short burst (<2s, must be excluded)
+      [3..5s]   silence
+      [5..9.5s] 4.5s speech tone (valid 3~10s chunk)
+      [9.5..12s] silence
+      [12..30s] 18.0s continuous speech tone (>10s, split into 8~10s chunks)
+      [30..32s] silence
+    """
+    def _silence(sec: float) -> np.ndarray:
+        return np.zeros(int(sr * sec), dtype=np.float32)
+
+    def _sine(sec: float, freq: float = 500.0) -> np.ndarray:
+        t = np.linspace(0.0, sec, int(sr * sec), endpoint=False)
+        return (0.35 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
+
+    return np.concatenate([
+        _silence(2.0),
+        _sine(1.0, 900.0),
+        _silence(2.0),
+        _sine(4.5, 450.0),
+        _silence(2.5),
+        _sine(18.0, 600.0),
+        _silence(2.0),
+    ])
+
+
+def test_load_urls_file_supports_shorts_and_comments(tmp_path):
+    """Verify load_urls_file handles Shorts, regular URLs, comments, and deduplication."""
+    urls_txt = tmp_path / "urls.txt"
+    urls_txt.write_text(
+        "# Batch URL list\n"
+        "\n"
+        "https://www.youtube.com/watch?v=VID_001\n"
+        "https://www.youtube.com/shorts/SHORT_001 # tactical radio clip\n"
+        "https://www.youtube.com/watch?v=VID_001\n"
+        "https://www.youtube.com/watch?v=REPLACE_WITH_ID\n",
+        encoding="utf-8",
+    )
+    loaded = load_urls_file(str(urls_txt))
+    assert loaded == [
+        "https://www.youtube.com/watch?v=VID_001",
+        "https://www.youtube.com/shorts/SHORT_001",
+    ]
+    assert os.path.exists("data/urls.txt")
+
+
+def test_detect_speech_segments_filters_short_and_splits_long():
+    """Verify energy-based VAD drops <2s bursts, keeps 3~10s chunks, and splits >10s spans into 8~10s."""
+    sr = 16000
+    wav = _make_silence_plus_sine_fixture(sr=sr)
+    segments = detect_speech_segments(wav, sample_rate=sr)
+
+    # 1.0s burst must be excluded; 4.5s -> 1 chunk; 18s -> 2 balanced chunks (~9.15s each)
+    assert len(segments) == 3, f"Expected 3 chunks, got {segments}"
+    for s_t, e_t in segments:
+        dur = e_t - s_t
+        assert 3.0 <= dur <= 10.0, f"Chunk duration out of 3~10s bounds: {dur:.2f}s ({s_t}->{e_t})"
+
+    # First kept chunk corresponds to the 4.5s tone (~5.0..9.5s), NOT the 1.0s burst (2..3s)
+    assert segments[0][0] >= 4.5
+    # Split chunks from 18s span should be cleanly around 8~10s each
+    assert 8.0 <= (segments[1][1] - segments[1][0]) <= 10.0
+    assert 8.0 <= (segments[2][1] - segments[2][0]) <= 10.0
+
+
+def test_build_from_urls_auto_segment_and_auto_transcribe(tmp_path):
+    """Verify --urls_file + --auto_segment + --auto_transcribe creates WAVs & field_manifest.csv."""
+    sr = 16000
+    wav = _make_silence_plus_sine_fixture(sr=sr)
+    urls = [
+        "https://www.youtube.com/shorts/TEST_SHORTS_1",
+        "https://www.youtube.com/watch?v=TEST_REGULAR_2",
+    ]
+    out_dir = tmp_path / "field_audio"
+    manifest_path = tmp_path / "field_manifest.csv"
+
+    def _fake_audio(url, dest_dir, idx):
+        # Shorts clip: first 11s (contains 1s burst + 4.5s tone -> 1 chunk)
+        # Regular clip: full 32s fixture (3 chunks)
+        if "shorts" in url:
+            return wav[: int(11.0 * sr)], sr
+        return wav, sr
+
+    entries = build_from_urls(
+        urls=urls,
+        output_dir=str(out_dir),
+        manifest_path=str(manifest_path),
+        sample_rate=sr,
+        auto_segment=True,
+        auto_transcribe=True,
+        subtitle_fetcher=lambda url, sub_dir: None,
+        audio_fetcher=_fake_audio,
+        transcriber=lambda p: f"AI 초안 {os.path.basename(p)}",
+    )
+
+    assert len(entries) == 4
+    assert manifest_path.exists()
+    for i, entry in enumerate(entries, start=1):
+        assert entry["status"] == "ai_draft_needs_review"
+        assert entry["text"] == f"AI 초안 clip_{i:03d}.wav"
+        wav_file = out_dir / f"clip_{i:03d}.wav"
+        assert wav_file.exists()
+        info = sf.info(wav_file)
+        assert info.samplerate == 16000
+        assert info.channels == 1
+        assert 3.0 <= info.duration <= 10.0
+
+    # Must be directly readable by eval_robustness custom manifest loader
+    loaded_for_eval = load_custom_audio_manifest(str(manifest_path), target_sr=16000)
+    assert len(loaded_for_eval) == 4
 
 
 if __name__ == "__main__":

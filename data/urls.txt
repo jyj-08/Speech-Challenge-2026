@@ -1,0 +1,5 @@
+# One YouTube or YouTube Shorts URL per line (lines starting with # are ignored)
+# Example regular video:
+# https://www.youtube.com/watch?v=VIDEO_ID
+# Example YouTube Shorts:
+# https://www.youtube.com/shorts/SHORTS_ID

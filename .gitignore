@@ -16,6 +16,7 @@ venv/
 data/*
 !data/.gitkeep
 !data/youtube_clips_template.csv
+!data/urls.txt
 
 # Training checkpoints & model outputs
 checkpoints/*

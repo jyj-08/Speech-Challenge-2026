@@ -1,17 +1,21 @@
 """Real-world battlefield/radio audio extractor and manifest builder.
 
-Supports three workflows:
-  1. Subtitle Candidate Extraction (--extract_from_url <YOUTUBE_URL>):
+Supports four workflows:
+  1. Batch URL List (--urls_file data/urls.txt):
+     Processes regular YouTube URLs and YouTube Shorts URLs line-by-line.
+     Uses Korean subtitles when available, or falls back to energy-based VAD
+     segmentation (--auto_segment) for subtitle-less videos/Shorts.
+  2. Subtitle Candidate Extraction (--extract_from_url <YOUTUBE_URL>):
      Downloads Korean subtitles via yt-dlp (--write-auto-sub --skip-download),
      parses VTT/SRT cues, merges/filters 3~10s utterances, and appends candidate rows
-     to data/youtube_clips_template.csv.
-  2. Audio Extraction & Trimming:
-     Reads CSV (url, start, end, text), downloads via yt-dlp, trims & converts via
-     ffmpeg to 16kHz Mono 16-bit PCM (.wav) in data/field_audio/.
-  3. AI Draft Transcription (--auto_transcribe):
-     For rows with empty 'text', transcribes the extracted .wav files using
-     Qwen/Qwen3-ASR-1.7B-hf (or specified ASR model), fills draft text back into the
-     input CSV for human typo review, and writes data/field_manifest.csv.
+     to data/youtube_clips_template.csv (with optional --auto_segment fallback).
+  3. Energy-based Speech Chunking (--auto_segment):
+     Analyzes waveform short-time RMS energy to extract 3~10s valid speech chunks,
+     dropping short <2s sound-effect bursts and splitting >10s spans into 8~10s chunks.
+  4. AI Draft Transcription (--auto_transcribe):
+     Transcribes extracted WAV clips lacking text via Qwen/Qwen3-ASR-1.7B-hf
+     (auto-detecting CPU/CUDA and 4-bit QLoRA), fills draft transcripts, marks
+     status='ai_draft_needs_review', and saves data/field_manifest.csv for easy review.
 """
 
 import argparse
@@ -25,6 +29,9 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+import soundfile as sf
 
 # Ensure project root is in sys.path
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -147,13 +154,11 @@ def parse_subtitle_cues(subtitle_content: str) -> List[Dict[str, Any]]:
         if not text or end_sec <= start_sec:
             continue
 
-        # Deduplicate rolling YouTube auto-caption frames with identical text or zero-length transitions
         if cues:
             prev = cues[-1]
             if text == prev["text"] and start_sec <= prev["end"] + 0.5:
                 prev["end"] = max(prev["end"], end_sec)
                 continue
-            # YouTube rolling VTT often repeats the previous cue's text on line 1 + new words on line 2
             if text.startswith(prev["text"] + " "):
                 suffix = text[len(prev["text"]):].strip()
                 if suffix and (end_sec - start_sec) < 0.2:
@@ -198,7 +203,6 @@ def merge_subtitle_segments(
         if not c_text or c_end <= c_start:
             continue
 
-        # Strip overlap prefix if rolling caption duplicated prior text
         if cur_texts:
             joined_cur = " ".join(cur_texts)
             if c_text.startswith(joined_cur):
@@ -228,14 +232,144 @@ def merge_subtitle_segments(
     return merged
 
 
+def _split_long_interval(
+    start_sec: float,
+    end_sec: float,
+    target_chunk_sec: float = 9.0,
+    max_chunk_sec: float = 10.0,
+) -> List[Tuple[float, float]]:
+    """Split an interval longer than max_chunk_sec into clean 8~10s (or balanced) chunks."""
+    chunks: List[Tuple[float, float]] = []
+    cur = start_sec
+    while cur < end_sec:
+        rem = end_sec - cur
+        if rem <= max_chunk_sec:
+            chunks.append((cur, end_sec))
+            break
+        if rem <= max_chunk_sec + target_chunk_sec:
+            half = rem / 2.0
+            chunks.append((cur, cur + half))
+            chunks.append((cur + half, end_sec))
+            break
+        chunks.append((cur, cur + target_chunk_sec))
+        cur += target_chunk_sec
+    return chunks
+
+
+def detect_speech_segments(
+    audio_array: np.ndarray,
+    sample_rate: int = 16000,
+    top_db: float = 28.0,
+    min_active_sec: float = 2.0,
+    min_chunk_sec: float = 3.0,
+    target_chunk_sec: float = 9.0,
+    max_chunk_sec: float = 10.0,
+    merge_gap_sec: float = 0.5,
+    pad_sec: float = 0.15,
+) -> List[Tuple[float, float]]:
+    """Detect non-silent speech intervals via short-time RMS energy and return 3~10s chunks.
+
+    - Discards short <2.0s bursts (e.g., transient sound effects).
+    - Expands 2.0~3.0s valid utterances up to 3.0s if surrounding margin exists.
+    - Splits segments >10.0s into balanced 8~10s chunks.
+    """
+    wav = np.asarray(audio_array, dtype=np.float32).flatten()
+    total_dur = len(wav) / float(sample_rate)
+    if total_dur < min_active_sec:
+        return []
+
+    frame_len = max(1, int(0.025 * sample_rate))
+    hop_len = max(1, int(0.010 * sample_rate))
+    if len(wav) < frame_len:
+        return []
+
+    num_frames = 1 + (len(wav) - frame_len) // hop_len
+    stride = wav.strides[0]
+    frames = np.lib.stride_tricks.as_strided(
+        wav,
+        shape=(num_frames, frame_len),
+        strides=(hop_len * stride, stride),
+    )
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    if float(np.max(rms)) < 1e-4:
+        return []
+
+    rms_db = 20.0 * np.log10(np.maximum(rms, 1e-7))
+    ref_db = float(np.percentile(rms_db, 98))
+    active = rms_db >= (ref_db - top_db)
+
+    raw_intervals: List[Tuple[float, float]] = []
+    in_seg = False
+    seg_start_idx = 0
+    for idx, is_act in enumerate(active):
+        if is_act and not in_seg:
+            in_seg = True
+            seg_start_idx = idx
+        elif not is_act and in_seg:
+            in_seg = False
+            s_t = (seg_start_idx * hop_len) / float(sample_rate)
+            e_t = min(total_dur, (idx * hop_len + frame_len) / float(sample_rate))
+            raw_intervals.append((s_t, e_t))
+    if in_seg:
+        s_t = (seg_start_idx * hop_len) / float(sample_rate)
+        raw_intervals.append((s_t, total_dur))
+
+    if not raw_intervals:
+        return []
+
+    # Merge intervals separated by brief pauses
+    merged: List[Tuple[float, float]] = [raw_intervals[0]]
+    for s_t, e_t in raw_intervals[1:]:
+        prev_s, prev_e = merged[-1]
+        if (s_t - prev_e) <= merge_gap_sec:
+            merged[-1] = (prev_s, max(prev_e, e_t))
+        else:
+            merged.append((s_t, e_t))
+
+    # Filter out <2s short bursts and apply gentle padding
+    valid_intervals: List[Tuple[float, float]] = []
+    for s_t, e_t in merged:
+        dur = e_t - s_t
+        if dur < min_active_sec:
+            continue
+        padded_s = max(0.0, s_t - pad_sec)
+        padded_e = min(total_dur, e_t + pad_sec)
+
+        # Gently expand 2~3s spoken utterances up to min_chunk_sec (3.0s) when possible
+        if (padded_e - padded_s) < min_chunk_sec and total_dur >= min_chunk_sec:
+            deficit = min_chunk_sec - (padded_e - padded_s)
+            left_shift = min(padded_s, deficit / 2.0)
+            padded_s -= left_shift
+            padded_e = min(total_dur, padded_e + (deficit - left_shift))
+            if (padded_e - padded_s) < min_chunk_sec:
+                padded_s = max(0.0, padded_e - min_chunk_sec)
+
+        if valid_intervals and padded_s < valid_intervals[-1][1]:
+            padded_s = valid_intervals[-1][1]
+
+        if (padded_e - padded_s) >= min_chunk_sec:
+            valid_intervals.append((padded_s, padded_e))
+
+    # Split >10s spans into 8~10s chunks
+    final_chunks: List[Tuple[float, float]] = []
+    for s_t, e_t in valid_intervals:
+        for c_s, c_e in _split_long_interval(
+            s_t, e_t, target_chunk_sec=target_chunk_sec, max_chunk_sec=max_chunk_sec
+        ):
+            if (c_e - c_s) >= min_chunk_sec:
+                final_chunks.append((round(c_s, 3), round(c_e, 3)))
+
+    return final_chunks
+
+
 def _download_subtitles_for_url(
     yt_dlp_cmd: List[str],
     url: str,
     dest_dir: str,
     sub_lang: str = "ko",
     logger: Optional[Any] = None,
-) -> str:
-    """Download Korean subtitles (.vtt/.srt) for a YouTube URL without downloading media."""
+) -> Optional[str]:
+    """Download Korean subtitles (.vtt/.srt) without media; return path or None if absent."""
     out_tmpl = os.path.join(dest_dir, "subtitle.%(ext)s")
     cmd = [
         *yt_dlp_cmd,
@@ -254,21 +388,19 @@ def _download_subtitles_for_url(
         url,
     ]
     if logger:
-        logger.info(f"Fetching '{sub_lang}' subtitles via yt-dlp: {url}")
+        logger.info(f"Checking '{sub_lang}' subtitles via yt-dlp: {url}")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"yt-dlp subtitle fetch failed for '{url}': {proc.stderr.strip()}")
+        if logger:
+            logger.warning(f"yt-dlp subtitle check returned non-zero for '{url}': {proc.stderr.strip()}")
+        return None
 
     candidates = [
         os.path.join(dest_dir, fn)
         for fn in sorted(os.listdir(dest_dir))
         if fn.endswith((".vtt", ".srt"))
     ]
-    if not candidates:
-        raise FileNotFoundError(
-            f"No '{sub_lang}' subtitle files (.vtt/.srt) found for URL: {url}"
-        )
-    return candidates[0]
+    return candidates[0] if candidates else None
 
 
 def extract_candidates_from_url(
@@ -294,6 +426,11 @@ def extract_candidates_from_url(
             sub_lang=sub_lang,
             logger=logger,
         )
+        if not sub_path:
+            raise FileNotFoundError(
+                f"No '{sub_lang}' subtitle files (.vtt/.srt) found for URL: {url}. "
+                f"Use --auto_segment --auto_transcribe to segment directly from audio."
+            )
         with open(sub_path, "r", encoding="utf-8-sig") as f:
             sub_text = f.read()
 
@@ -310,10 +447,7 @@ def extract_candidates_from_url(
             r for r in load_clips_csv(input_csv) if not _is_placeholder_url(r["url"])
         ]
 
-    seen_keys = {
-        (r["url"], r["start"], r["end"])
-        for r in existing_rows
-    }
+    seen_keys = {(r["url"], r["start"], r["end"]) for r in existing_rows}
 
     added_rows: List[Dict[str, str]] = []
     for seg in segments:
@@ -376,6 +510,32 @@ def _download_source_audio(
             return os.path.join(dest_dir, fname)
 
     raise FileNotFoundError(f"Downloaded audio file not found in '{dest_dir}' for '{url}'.")
+
+
+def _convert_to_full_wav(
+    ffmpeg_bin: str,
+    src_audio_path: str,
+    out_wav_path: str,
+    sample_rate: int = 16000,
+) -> None:
+    """Convert any source audio file into 16kHz Mono 16-bit PCM WAV via ffmpeg."""
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        src_audio_path,
+        "-vn",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "1",
+        "-c:a",
+        "pcm_s16le",
+        out_wav_path,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg conversion failed for '{src_audio_path}': {proc.stderr.strip()}")
 
 
 def _trim_and_convert_wav(
@@ -445,14 +605,51 @@ def write_clips_csv(input_csv: str, rows: List[Dict[str, str]]) -> None:
             writer.writerow({k: row.get(k, "") for k in fieldnames})
 
 
+def load_urls_file(urls_file: str) -> List[str]:
+    """Read YouTube / YouTube Shorts URLs line-by-line, ignoring blank & # comment lines."""
+    if not os.path.exists(urls_file):
+        raise FileNotFoundError(f"URLs file not found: {urls_file}")
+
+    urls: List[str] = []
+    seen = set()
+    with open(urls_file, "r", encoding="utf-8-sig") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            # Strip trailing inline comments preceded by whitespace
+            line = re.split(r"\s+#", line, maxsplit=1)[0].strip()
+            if not line or _is_placeholder_url(line):
+                continue
+            if line not in seen:
+                seen.add(line)
+                urls.append(line)
+    return urls
+
+
+def _write_field_manifest(manifest_path: str, entries: List[Dict[str, str]]) -> None:
+    """Save field_manifest.csv with audio_filepath, text, and review status."""
+    os.makedirs(os.path.dirname(os.path.abspath(manifest_path)), exist_ok=True)
+    fieldnames = ["audio_filepath", "text", "status"]
+    with open(manifest_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for entry in entries:
+            writer.writerow({
+                "audio_filepath": entry["audio_filepath"],
+                "text": entry.get("text", ""),
+                "status": entry.get("status", "ok"),
+            })
+
+
 def _make_default_transcriber(
     model_id: str = "Qwen/Qwen3-ASR-1.7B-hf",
     model_family: Optional[str] = None,
     language: str = "Korean",
-    use_4bit: bool = False,
+    use_4bit: Optional[bool] = None,
     max_new_tokens: int = 256,
 ) -> Callable[[str], str]:
-    """Lazily load Qwen3-ASR / Whisper model once and return a wav_path -> text callable."""
+    """Lazily load Qwen3-ASR / Whisper model once (auto-detecting CPU/CUDA & 4-bit QLoRA)."""
     import torch
     from src.eval_metrics import _generate_transcription
     from src.model import (
@@ -464,13 +661,23 @@ def _make_default_transcriber(
 
     device = get_default_device()
     effective_family = "qwen3_asr" if is_qwen3_asr_family(model_family, model_id) else "whisper"
+
+    if use_4bit is None:
+        use_4bit = (
+            device.type == "cuda"
+            and effective_family == "qwen3_asr"
+            and importlib.util.find_spec("bitsandbytes") is not None
+        )
+    else:
+        use_4bit = bool(use_4bit) and device.type == "cuda"
+
     model, processor = load_asr_model_and_processor(
         model_id=model_id,
         device=device,
         language=language,
         task="transcribe",
         model_family=effective_family,
-        use_4bit=use_4bit and torch.cuda.is_available(),
+        use_4bit=use_4bit,
     )
     model.eval()
 
@@ -492,6 +699,271 @@ def _make_default_transcriber(
     return _transcribe_wav
 
 
+def _apply_auto_transcription(
+    items: List[Dict[str, Any]],
+    asr_model_id: str,
+    asr_model_family: Optional[str],
+    language: str,
+    use_4bit: Optional[bool],
+    transcriber: Optional[Callable[[str], str]],
+    logger: Any,
+) -> int:
+    """Populate empty 'text' fields using ASR model and mark status='ai_draft_needs_review'."""
+    needs_draft = [item for item in items if not item.get("text")]
+    if not needs_draft:
+        return 0
+
+    logger.info(
+        f"\n[AI Draft Transcription] {len(needs_draft)}개 빈 전사 클립에 대해 "
+        f"'{asr_model_id}' 추론을 시작합니다..."
+    )
+    infer_fn = transcriber or _make_default_transcriber(
+        model_id=asr_model_id,
+        model_family=asr_model_family,
+        language=language,
+        use_4bit=use_4bit,
+    )
+
+    drafted_count = 0
+    for item in needs_draft:
+        draft_text = infer_fn(item["wav_path"])
+        item["text"] = draft_text
+        item["status"] = "ai_draft_needs_review"
+        drafted_count += 1
+        logger.info(
+            f"  [검수 필요 - ai_draft_needs_review] {item['rel_wav_path']} -> \"{draft_text}\""
+        )
+
+    return drafted_count
+
+
+def _slice_full_audio_to_clips(
+    wav_array: np.ndarray,
+    sample_rate: int,
+    segments: List[Tuple[float, float]],
+    output_dir: str,
+    start_clip_idx: int,
+    skip_existing: bool,
+    logger: Any,
+) -> List[Dict[str, Any]]:
+    """Save detected speech intervals as 16kHz Mono PCM16 WAV files and return item dicts."""
+    created: List[Dict[str, Any]] = []
+    clip_idx = start_clip_idx
+    total_samples = len(wav_array)
+
+    for s_sec, e_sec in segments:
+        clip_name = f"clip_{clip_idx:03d}.wav"
+        out_wav_path = os.path.join(output_dir, clip_name)
+        rel_wav_path = out_wav_path.replace("\\", "/")
+
+        if skip_existing and os.path.exists(out_wav_path) and os.path.getsize(out_wav_path) > 44:
+            logger.info(f"Skipping existing segmented clip: {rel_wav_path}")
+        else:
+            s_sample = max(0, int(round(s_sec * sample_rate)))
+            e_sample = min(total_samples, int(round(e_sec * sample_rate)))
+            chunk = np.asarray(wav_array[s_sample:e_sample], dtype=np.float32)
+            sf.write(out_wav_path, chunk, sample_rate, subtype="PCM_16")
+            logger.info(
+                f"Saved auto-segmented clip {rel_wav_path} "
+                f"({s_sec:.2f}s -> {e_sec:.2f}s, {e_sec - s_sec:.2f}s, {sample_rate}Hz Mono PCM16)"
+            )
+
+        created.append({
+            "wav_path": out_wav_path,
+            "rel_wav_path": rel_wav_path,
+            "text": "",
+            "status": "needs_transcription",
+        })
+        clip_idx += 1
+
+    return created
+
+
+def build_from_urls(
+    urls: List[str],
+    output_dir: str = "data/field_audio",
+    manifest_path: str = "data/field_manifest.csv",
+    sample_rate: int = 16000,
+    skip_existing: bool = False,
+    auto_segment: bool = True,
+    auto_transcribe: bool = False,
+    sub_lang: str = "ko",
+    min_sec: float = 3.0,
+    max_sec: float = 10.0,
+    max_clips: Optional[int] = None,
+    asr_model_id: str = "Qwen/Qwen3-ASR-1.7B-hf",
+    asr_model_family: Optional[str] = None,
+    language: str = "Korean",
+    use_4bit: Optional[bool] = None,
+    transcriber: Optional[Callable[[str], str]] = None,
+    audio_fetcher: Optional[Callable[[str, str, int], Tuple[np.ndarray, int]]] = None,
+    subtitle_fetcher: Optional[Callable[[str, str], Optional[str]]] = None,
+    logger: Optional[Any] = None,
+) -> List[Dict[str, str]]:
+    """Batch-process regular YouTube & Shorts URLs into field WAVs and field_manifest.csv."""
+    if logger is None:
+        logger = setup_logger("build_field_dataset")
+
+    if not urls:
+        raise ValueError("No valid URLs found to process.")
+
+    yt_dlp_cmd: Optional[List[str]] = None
+    ffmpeg_bin: Optional[str] = None
+    if audio_fetcher is None:
+        yt_dlp_cmd, ffmpeg_bin = check_dependencies(require_ffmpeg=True)
+
+    os.makedirs(output_dir, exist_ok=True)
+    processed_clips: List[Dict[str, Any]] = []
+    next_clip_idx = 1
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        for u_idx, url in enumerate(urls, start=1):
+            logger.info(f"\n=== [{u_idx}/{len(urls)}] Processing URL: {url} ===")
+
+            # 1. Try Korean subtitles first
+            sub_dir = os.path.join(tmp_dir, f"sub_{u_idx}")
+            os.makedirs(sub_dir, exist_ok=True)
+            if subtitle_fetcher is not None:
+                sub_path = subtitle_fetcher(url, sub_dir)
+            elif yt_dlp_cmd is not None:
+                sub_path = _download_subtitles_for_url(
+                    yt_dlp_cmd=yt_dlp_cmd,
+                    url=url,
+                    dest_dir=sub_dir,
+                    sub_lang=sub_lang,
+                    logger=logger,
+                )
+            else:
+                sub_path = None
+
+            sub_segments: List[Dict[str, Any]] = []
+            if sub_path and os.path.exists(sub_path):
+                with open(sub_path, "r", encoding="utf-8-sig") as f:
+                    cues = parse_subtitle_cues(f.read())
+                sub_segments = merge_subtitle_segments(
+                    cues, min_duration=min_sec, max_duration=max_sec
+                )
+                if max_clips is not None and max_clips > 0:
+                    sub_segments = sub_segments[:max_clips]
+
+            # 2. Load/download full 16kHz Mono PCM16 WAV once per URL
+            if not sub_segments and not auto_segment:
+                logger.warning(
+                    f"No '{sub_lang}' subtitle segments found for '{url}'. "
+                    f"(--auto_segment 옵션 사용 시 오디오 에너지 기반 자동 분할 가능) Skipping."
+                )
+                continue
+
+            if audio_fetcher is not None:
+                wav_array, sr = audio_fetcher(url, tmp_dir, u_idx)
+            else:
+                assert yt_dlp_cmd is not None and ffmpeg_bin is not None
+                raw_audio_path = _download_source_audio(
+                    yt_dlp_cmd=yt_dlp_cmd,
+                    url=url,
+                    dest_dir=tmp_dir,
+                    idx=u_idx,
+                    logger=logger,
+                )
+                full_wav_path = os.path.join(tmp_dir, f"full_{u_idx:03d}.wav")
+                _convert_to_full_wav(
+                    ffmpeg_bin=ffmpeg_bin,
+                    src_audio_path=raw_audio_path,
+                    out_wav_path=full_wav_path,
+                    sample_rate=sample_rate,
+                )
+                wav_array, sr = sf.read(full_wav_path, dtype="float32")
+                if wav_array.ndim > 1:
+                    wav_array = np.mean(wav_array, axis=1)
+
+            if sub_segments:
+                logger.info(
+                    f"Found {len(sub_segments)} subtitle segment(s) ({min_sec:g}~{max_sec:g}s) for '{url}'."
+                )
+                total_samples = len(wav_array)
+                for seg in sub_segments:
+                    clip_name = f"clip_{next_clip_idx:03d}.wav"
+                    out_wav_path = os.path.join(output_dir, clip_name)
+                    rel_wav_path = out_wav_path.replace("\\", "/")
+
+                    if not (skip_existing and os.path.exists(out_wav_path) and os.path.getsize(out_wav_path) > 44):
+                        s_sample = max(0, int(round(float(seg["start"]) * sr)))
+                        e_sample = min(total_samples, int(round(float(seg["end"]) * sr)))
+                        chunk = np.asarray(wav_array[s_sample:e_sample], dtype=np.float32)
+                        sf.write(out_wav_path, chunk, sr, subtype="PCM_16")
+                        logger.info(f"Saved subtitle clip {rel_wav_path} -> \"{seg['text']}\"")
+
+                    processed_clips.append({
+                        "wav_path": out_wav_path,
+                        "rel_wav_path": rel_wav_path,
+                        "text": seg["text"],
+                        "status": "subtitle_ok",
+                    })
+                    next_clip_idx += 1
+            else:
+                logger.info(
+                    f"No '{sub_lang}' subtitles available; running energy-based VAD segmentation (--auto_segment)..."
+                )
+                vad_segments = detect_speech_segments(
+                    wav_array,
+                    sample_rate=sr,
+                    min_chunk_sec=min_sec,
+                    max_chunk_sec=max_sec,
+                )
+                if max_clips is not None and max_clips > 0:
+                    vad_segments = vad_segments[:max_clips]
+                logger.info(
+                    f"Detected {len(vad_segments)} valid speech chunk(s) (3~10s) from '{url}'."
+                )
+                seg_items = _slice_full_audio_to_clips(
+                    wav_array=wav_array,
+                    sample_rate=sr,
+                    segments=vad_segments,
+                    output_dir=output_dir,
+                    start_clip_idx=next_clip_idx,
+                    skip_existing=skip_existing,
+                    logger=logger,
+                )
+                processed_clips.extend(seg_items)
+                next_clip_idx += len(seg_items)
+
+    # 3. AI Draft Transcription for clips without subtitle text
+    if auto_transcribe:
+        drafted = _apply_auto_transcription(
+            items=processed_clips,
+            asr_model_id=asr_model_id,
+            asr_model_family=asr_model_family,
+            language=language,
+            use_4bit=use_4bit,
+            transcriber=transcriber,
+            logger=logger,
+        )
+        if drafted:
+            logger.info(
+                f"\n[검수 안내] AI 초안 전사 {drafted}건이 '{manifest_path}'에 "
+                f"`status=ai_draft_needs_review` 상태로 저장됩니다.\n"
+                f"           '{manifest_path}' 파일을 열어 오타만 수정한 뒤 평가를 진행해 주세요."
+            )
+    else:
+        for item in processed_clips:
+            if not item["text"]:
+                item["status"] = "needs_manual_text"
+
+    manifest_entries = [
+        {
+            "audio_filepath": item["rel_wav_path"],
+            "text": item["text"],
+            "status": item["status"],
+        }
+        for item in processed_clips
+    ]
+    _write_field_manifest(manifest_path, manifest_entries)
+    logger.info(
+        f"Manifest saved: {manifest_path} ({len(manifest_entries)} clip(s))."
+    )
+    return manifest_entries
+
+
 def build_field_dataset(
     input_csv: str = "data/youtube_clips_template.csv",
     output_dir: str = "data/field_audio",
@@ -502,11 +974,11 @@ def build_field_dataset(
     asr_model_id: str = "Qwen/Qwen3-ASR-1.7B-hf",
     asr_model_family: Optional[str] = None,
     language: str = "Korean",
-    use_4bit: bool = False,
+    use_4bit: Optional[bool] = None,
     transcriber: Optional[Callable[[str], str]] = None,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
-    """Download, trim, optionally AI-draft-transcribe clips, and build field_manifest.csv."""
+    """Download, trim, optionally AI-draft-transcribe CSV clips, and build field_manifest.csv."""
     if logger is None:
         logger = setup_logger("build_field_dataset")
 
@@ -515,6 +987,7 @@ def build_field_dataset(
         raise ValueError(f"No clip rows found in '{input_csv}'.")
 
     yt_dlp_cmd, ffmpeg_bin = check_dependencies(require_ffmpeg=True)
+    assert ffmpeg_bin is not None
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(manifest_path)), exist_ok=True)
 
@@ -577,50 +1050,40 @@ def build_field_dataset(
                 "wav_path": out_wav_path,
                 "rel_wav_path": rel_wav_path,
                 "text": text,
+                "status": "manual_ok" if text else "needs_transcription",
             })
 
-    # Optional AI draft transcription for rows missing 'text'
-    needs_draft = [item for item in processed_clips if not item["text"]]
-    if auto_transcribe and needs_draft:
-        logger.info(
-            f"\n[AI Draft Transcription] {len(needs_draft)}개 빈 전사 행에 대해 "
-            f"'{asr_model_id}' 추론을 시작합니다..."
-        )
-        infer_fn = transcriber or _make_default_transcriber(
-            model_id=asr_model_id,
-            model_family=asr_model_family,
+    if auto_transcribe:
+        drafted_count = _apply_auto_transcription(
+            items=processed_clips,
+            asr_model_id=asr_model_id,
+            asr_model_family=asr_model_family,
             language=language,
             use_4bit=use_4bit,
+            transcriber=transcriber,
+            logger=logger,
         )
-
-        drafted_count = 0
-        for item in needs_draft:
-            draft_text = infer_fn(item["wav_path"])
-            item["text"] = draft_text
-            rows[item["row_index"]]["text"] = draft_text
-            drafted_count += 1
+        if drafted_count:
+            for item in processed_clips:
+                if item["status"] == "ai_draft_needs_review":
+                    rows[item["row_index"]]["text"] = item["text"]
+            write_clips_csv(input_csv, rows)
             logger.info(
-                f"  [검수 필요 Row {item['row_index'] + 1}] {item['rel_wav_path']} -> \"{draft_text}\""
+                f"\n[검수 안내] AI 초안 전사 {drafted_count}건이 '{input_csv}' 및 '{manifest_path}'에 저장되었습니다.\n"
+                f"           오타만 수정한 뒤 `python src/build_field_dataset.py --input_csv {input_csv} --skip_existing`를 "
+                f"실행하면 오디오 재다운로드 없이 '{manifest_path}'가 갱신됩니다."
             )
 
-        write_clips_csv(input_csv, rows)
-        logger.info(
-            f"\n[안내] AI 초안 전사 {drafted_count}건이 '{input_csv}'에 자동 저장되었습니다.\n"
-            f"       '{input_csv}'의 오타/전사 오류만 검수·수정한 뒤 "
-            f"`python src/build_field_dataset.py --input_csv {input_csv} --skip_existing`를 "
-            f"다시 실행하면 오디오 재다운로드 없이 '{manifest_path}'가 갱신됩니다."
-        )
-
     manifest_entries = [
-        {"audio_filepath": item["rel_wav_path"], "text": item["text"]}
+        {
+            "audio_filepath": item["rel_wav_path"],
+            "text": item["text"],
+            "status": item["status"],
+        }
         for item in processed_clips
         if item["text"]
     ]
-
-    with open(manifest_path, "w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["audio_filepath", "text"])
-        writer.writeheader()
-        writer.writerows(manifest_entries)
+    _write_field_manifest(manifest_path, manifest_entries)
 
     logger.info(
         f"Manifest saved: {manifest_path} ({len(manifest_entries)} clip(s) ready for eval_robustness.py --mode custom)"
@@ -630,23 +1093,34 @@ def build_field_dataset(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build custom battlefield/radio WAV dataset & manifest from YouTube clips"
+        description="Build custom battlefield/radio WAV dataset & manifest from YouTube / Shorts clips"
+    )
+    parser.add_argument(
+        "--urls_file",
+        type=str,
+        default=None,
+        help="Path to text file containing YouTube / Shorts URLs (one URL per line, e.g. data/urls.txt)",
     )
     parser.add_argument(
         "--extract_from_url",
         type=str,
         default=None,
-        help="YouTube URL to fetch Korean subtitles and append 3~10s candidate rows to --input_csv",
+        help="Single YouTube / Shorts URL to extract candidate rows (or audio chunks with --auto_segment)",
+    )
+    parser.add_argument(
+        "--auto_segment",
+        action="store_true",
+        help="Automatically split subtitle-less audio into 3~10s speech chunks via RMS energy threshold",
     )
     parser.add_argument(
         "--sub_lang",
         type=str,
         default="ko",
-        help="Subtitle language code for --extract_from_url (default: ko)",
+        help="Subtitle language code (default: ko)",
     )
     parser.add_argument("--min_sec", type=float, default=3.0, help="Min candidate clip length in seconds")
     parser.add_argument("--max_sec", type=float, default=10.0, help="Max candidate clip length in seconds")
-    parser.add_argument("--max_clips", type=int, default=None, help="Optional cap on extracted candidate rows")
+    parser.add_argument("--max_clips", type=int, default=None, help="Optional cap on extracted clips per URL")
     parser.add_argument(
         "--input_csv",
         type=str,
@@ -663,7 +1137,7 @@ def parse_args() -> argparse.Namespace:
         "--manifest_path",
         type=str,
         default="data/field_manifest.csv",
-        help="Output manifest CSV path (audio_filepath,text)",
+        help="Output manifest CSV path (audio_filepath,text,status)",
     )
     parser.add_argument("--sample_rate", type=int, default=16000, help="Target sample rate (Hz)")
     parser.add_argument(
@@ -674,7 +1148,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--auto_transcribe",
         action="store_true",
-        help="Auto-fill empty 'text' rows using ASR model and save draft text back into --input_csv",
+        help="Auto-fill empty 'text' clips using ASR model and mark status='ai_draft_needs_review'",
     )
     parser.add_argument(
         "--asr_model_id",
@@ -689,7 +1163,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional model family override for --auto_transcribe ('qwen3_asr' or 'whisper')",
     )
     parser.add_argument("--language", type=str, default="Korean", help="Language for --auto_transcribe")
-    parser.add_argument("--use_4bit", action="store_true", help="Use 4-bit QLoRA quantization for --auto_transcribe")
+    parser.add_argument(
+        "--use_4bit",
+        action="store_true",
+        default=None,
+        help="Force 4-bit QLoRA quantization for --auto_transcribe (auto-enabled on CUDA if available)",
+    )
     return parser.parse_args()
 
 
@@ -697,7 +1176,50 @@ def main() -> None:
     args = parse_args()
     logger = setup_logger("build_field_dataset")
     try:
+        if args.urls_file:
+            urls = load_urls_file(args.urls_file)
+            build_from_urls(
+                urls=urls,
+                output_dir=args.output_dir,
+                manifest_path=args.manifest_path,
+                sample_rate=args.sample_rate,
+                skip_existing=args.skip_existing,
+                auto_segment=args.auto_segment,
+                auto_transcribe=args.auto_transcribe,
+                sub_lang=args.sub_lang,
+                min_sec=args.min_sec,
+                max_sec=args.max_sec,
+                max_clips=args.max_clips,
+                asr_model_id=args.asr_model_id,
+                asr_model_family=args.asr_model_family,
+                language=args.language,
+                use_4bit=args.use_4bit,
+                logger=logger,
+            )
+            return
+
         if args.extract_from_url:
+            if args.auto_segment:
+                build_from_urls(
+                    urls=[args.extract_from_url],
+                    output_dir=args.output_dir,
+                    manifest_path=args.manifest_path,
+                    sample_rate=args.sample_rate,
+                    skip_existing=args.skip_existing,
+                    auto_segment=True,
+                    auto_transcribe=args.auto_transcribe,
+                    sub_lang=args.sub_lang,
+                    min_sec=args.min_sec,
+                    max_sec=args.max_sec,
+                    max_clips=args.max_clips,
+                    asr_model_id=args.asr_model_id,
+                    asr_model_family=args.asr_model_family,
+                    language=args.language,
+                    use_4bit=args.use_4bit,
+                    logger=logger,
+                )
+                return
+
             added = extract_candidates_from_url(
                 url=args.extract_from_url,
                 input_csv=args.input_csv,
