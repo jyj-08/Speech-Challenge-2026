@@ -19,12 +19,14 @@ from src.build_field_dataset import (
     build_field_dataset,
     build_from_urls,
     classify_radio_clip,
+    clean_field_transcript,
     crop_subtitle_region,
     detect_speech_segments,
     enrich_manifest_with_ocr,
     expand_playlist_urls,
     extract_candidates_from_url,
     extract_ocr_subtitle_for_clip,
+    is_non_speech_or_hallucinated,
     is_playlist_url,
     load_clips_csv,
     load_urls_file,
@@ -34,6 +36,7 @@ from src.build_field_dataset import (
     parse_timestamp_seconds,
     prune_unused_field_audio,
     separate_vocals_with_demucs,
+    strip_repeated_video_watermarks,
 )
 from src.eval_robustness import load_custom_audio_manifest
 from src.analyze_domain_realism import run_domain_realism_analysis
@@ -330,14 +333,14 @@ def test_build_from_urls_auto_segment_and_auto_transcribe(tmp_path):
         auto_transcribe=True,
         subtitle_fetcher=lambda url, sub_dir: None,
         audio_fetcher=_fake_audio,
-        transcriber=lambda p: f"AI 초안 {os.path.basename(p)}",
+        transcriber=lambda p: f"AI 초안 전사 {os.path.basename(p)}",
     )
 
     assert len(entries) == 4
     assert manifest_path.exists()
     for i, entry in enumerate(entries, start=1):
         assert entry["status"] == "ai_draft_needs_review"
-        assert entry["text"] == f"AI 초안 clip_{i:03d}.wav"
+        assert entry["text"] == f"AI 초안 전사 clip_{i:03d}.wav"
         wav_file = out_dir / f"clip_{i:03d}.wav"
         assert wav_file.exists()
         info = sf.info(wav_file)
@@ -682,6 +685,70 @@ def test_prune_unused_field_audio(tmp_path):
     assert kept_wav.exists()
     assert not orphan_wav.exists()
     assert keep_marker.exists()
+
+
+def test_sanitize_hallucinations_tags_watermarks_and_clean_build(tmp_path):
+    """Verify automatic blocking of hallucinations/[음악]/watermarks and --clean_build reset."""
+    # 1. Tag cleanup
+    raw = "[음악] >> (불길) 세다 수관 좀만 밀어줘 [웃음] [박수]"
+    assert clean_field_transcript(raw) == "세다 수관 좀만 밀어줘"
+
+    # 2. Rejection rules
+    assert is_non_speech_or_hallucinated("[음악] [웃음]")[0] is True
+    assert is_non_speech_or_hallucinated("아 아 아 아 아 아")[0] is True
+    assert is_non_speech_or_hallucinated("으아아아아아아")[0] is True
+    assert is_non_speech_or_hallucinated("#kA? #기로 시 L거")[0] is True
+    assert is_non_speech_or_hallucinated("무 포")[0] is True
+    assert is_non_speech_or_hallucinated("15 200")[0] is True
+    assert is_non_speech_or_hallucinated("포수 대탄 이동전차")[0] is False
+
+    # 3. Repeated watermark & static title stripping
+    wm_items = [
+        {"url": "u1", "rel_wav_path": "a1.wav", "text": "세다 어느9월의황학동 터진다 어느9월의황학동", "status": "ocr_extracted"},
+        {"url": "u1", "rel_wav_path": "a2.wav", "text": "수관 밀어줘 어느9월의황학동 잡히겠다 어느9월의황학동", "status": "ocr_extracted"},
+        {"url": "u2", "rel_wav_path": "b1.wav", "text": "육군 수기사 승호대대", "status": "ocr_extracted"},
+        {"url": "u2", "rel_wav_path": "b2.wav", "text": "육군 수기사 승호대대", "status": "ocr_extracted"},
+    ]
+    strip_repeated_video_watermarks(wm_items)
+    assert wm_items[0]["text"] == "세다 터진다"
+    assert wm_items[1]["text"] == "수관 밀어줘 잡히겠다"
+    assert wm_items[2]["text"] == ""
+    assert wm_items[3]["text"] == ""
+
+    # 4. End-to-end build_from_urls with clean_build + hallucination/non-speech rejection & WAV removal
+    sr = 16000
+    wav = _make_silence_plus_sine_fixture(sr=sr)  # produces 3 VAD chunks (~4.5s, ~9s, ~9s)
+    out_dir = tmp_path / "field_audio"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stale_wav = out_dir / "clip_099.wav"
+    sf.write(stale_wav, np.zeros(sr, dtype=np.float32), sr, subtype="PCM_16")
+    manifest_csv = tmp_path / "field_manifest.csv"
+    manifest_csv.write_text("audio_filepath,text,status\nstale.wav,낡은 행,subtitle_ok\n", encoding="utf-8")
+
+    transcripts = iter([
+        "아 아 아 아 아 아",                       # clip_001 -> repeat hallucination -> dropped & WAV deleted
+        "[음악] (잡음) 현시간부로 전차 기동 개시",     # clip_002 -> cleaned & kept
+        "[음악] [웃음]",                            # clip_003 -> non-speech -> dropped & WAV deleted
+    ])
+    entries = build_from_urls(
+        urls=["https://www.youtube.com/shorts/TEST_SANITIZE"],
+        output_dir=str(out_dir),
+        manifest_path=str(manifest_csv),
+        sample_rate=sr,
+        auto_segment=True,
+        auto_transcribe=True,
+        clean_build=True,
+        subtitle_fetcher=lambda url, d: None,
+        audio_fetcher=lambda url, d, i: (wav, sr),
+        transcriber=lambda p: next(transcripts),
+    )
+
+    assert not stale_wav.exists()
+    assert len(entries) == 1
+    assert entries[0]["text"] == "현시간부로 전차 기동 개시"
+    assert not (out_dir / "clip_001.wav").exists()
+    assert (out_dir / "clip_002.wav").exists()
+    assert not (out_dir / "clip_003.wav").exists()
 
 
 if __name__ == "__main__":

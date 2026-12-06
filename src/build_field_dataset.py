@@ -1623,6 +1623,185 @@ def prune_unused_field_audio(
     }
 
 
+def clean_field_transcript(text: str) -> str:
+    """Strip non-speech tags ([음악], [웃음], [박수]), '>>', parenthetical notes, and excess spaces."""
+    s = str(text or "")
+    s = re.sub(r"\[[^\]]*\]", " ", s)
+    s = re.sub(r"\([^)]*\)", " ", s)
+    s = s.replace(">>", " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"^[,;.\s]+", "", s).strip()
+    return s
+
+
+def is_non_speech_or_hallucinated(
+    text: str,
+    min_korean_chars: int = 3,
+) -> Tuple[bool, str]:
+    """Return (True, reason) for non-speech noise, OCR symbol garbage, or 4+ repeat hallucinations."""
+    cleaned = clean_field_transcript(text)
+    if not cleaned:
+        return True, "empty_or_non_speech_tags"
+
+    compact = re.sub(r"\s+", "", cleaned)
+    # 1. Broken OCR symbols (e.g. '#kA? #기로 시 L거')
+    hash_or_sym = re.findall(r"[#@$^&*~|<>\\]", cleaned)
+    broken_marks = re.findall(r"[#@$^&*~|<>\\?]", cleaned)
+    if hash_or_sym or len(broken_marks) >= 2:
+        return True, "ocr_broken_symbols"
+
+    # 2. Single-character/syllable 4+ consecutive repeat hallucination ('아 아 아...', '으아아아아...')
+    if re.search(r"([\uAC00-\uD7A3A-Za-z0-9])\1{3,}", compact):
+        return True, "char_repeat_hallucination"
+
+    # 3. Repeated short token / infinite ASR loop hallucination
+    if re.search(r"(?:^|\s)(\S+)(?:\s+\1){3,}(?:\s|$)", cleaned):
+        return True, "token_repeat_hallucination"
+    tokens = cleaned.split()
+    if len(tokens) >= 8 and (len(set(tokens)) / float(len(tokens))) < 0.28:
+        return True, "phrase_loop_hallucination"
+
+    # 4. Require minimum valid Hangul syllables (>= 3)
+    korean_chars = re.findall(r"[\uAC00-\uD7A3]", cleaned)
+    if len(korean_chars) < min_korean_chars:
+        return True, f"too_few_korean_chars({len(korean_chars)}<{min_korean_chars})"
+
+    return False, ""
+
+
+def strip_repeated_video_watermarks(
+    items: List[Dict[str, Any]],
+    logger: Optional[Any] = None,
+) -> int:
+    """Detect and strip fixed title banners and repeated inline channel watermarks per source URL."""
+    from collections import Counter, defaultdict
+
+    by_url: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for item in items:
+        url = str(item.get("url") or "").strip()
+        if url and str(item.get("text") or "").strip():
+            by_url[url].append(item)
+
+    modified = 0
+    for url, group in by_url.items():
+        if len(group) < 2:
+            continue
+
+        # 1. Clear static identical full-clip OCR overlay repeated across >=2 clips of same video
+        ocr_texts = Counter(
+            clean_field_transcript(str(it.get("text") or ""))
+            for it in group
+            if it.get("status") == "ocr_extracted" and clean_field_transcript(str(it.get("text") or ""))
+        )
+        static_ocr_banners = {txt for txt, cnt in ocr_texts.items() if cnt >= 2}
+        for it in group:
+            if it.get("status") == "ocr_extracted":
+                cur_clean = clean_field_transcript(str(it.get("text") or ""))
+                if cur_clean in static_ocr_banners:
+                    if logger:
+                        logger.info(
+                            f"  [Static OCR Title Removed] {it.get('rel_wav_path')} -> \"{cur_clean}\""
+                        )
+                    it["text"] = ""
+                    it["status"] = "needs_ocr_fallback"
+                    modified += 1
+
+        # 2. Detect repeated inline channel watermarks (e.g. token repeating >=2x inside a clip across clips)
+        doc_freq: Counter = Counter()
+        intra_repeat_tokens = set()
+        for it in group:
+            cur_clean = clean_field_transcript(str(it.get("text") or ""))
+            if not cur_clean:
+                continue
+            toks = [t for t in cur_clean.split() if len(t) >= 4 and not t.isdigit()]
+            tok_counts = Counter(toks)
+            for tok, cnt in tok_counts.items():
+                doc_freq[tok] += 1
+                if cnt >= 2:
+                    intra_repeat_tokens.add(tok)
+
+        watermarks = {
+            tok
+            for tok, df in doc_freq.items()
+            if (df >= 2 and tok in intra_repeat_tokens)
+            or (df >= 3 and len(group) >= 3 and (df / float(len(group))) >= 0.75)
+            or (df >= 2 and tok.startswith(("#", "@")))
+        }
+        if watermarks:
+            for it in group:
+                orig = str(it.get("text") or "")
+                updated = orig
+                for wm in watermarks:
+                    updated = re.sub(re.escape(wm), " ", updated)
+                updated = clean_field_transcript(updated)
+                if updated != clean_field_transcript(orig):
+                    if logger:
+                        logger.info(
+                            f"  [Watermark Stripped] {it.get('rel_wav_path')} | removed={sorted(watermarks)}"
+                        )
+                    it["text"] = updated
+                    modified += 1
+
+    return modified
+
+
+def _apply_non_speech_filter(
+    items: List[Dict[str, Any]],
+    min_korean_chars: int = 3,
+    logger: Optional[Any] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Clean transcripts and filter out non-speech, broken OCR, or hallucinated-repeat clips."""
+    kept: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+    for item in items:
+        cleaned = clean_field_transcript(str(item.get("text") or ""))
+        item["text"] = cleaned
+        is_bad, reason = is_non_speech_or_hallucinated(cleaned, min_korean_chars=min_korean_chars)
+        if is_bad:
+            item["status"] = "filtered_non_speech"
+            item["filter_reason"] = reason
+            rejected.append(item)
+            if logger:
+                rel = item.get("rel_wav_path") or item.get("audio_filepath")
+                logger.info(f"  [filtered_non_speech] {rel} | reason={reason} | text=\"{cleaned[:40]}\"")
+        else:
+            kept.append(item)
+
+    if logger and rejected:
+        logger.info(
+            f"[Sanitize Filter] 비음성/반복환각/OCR오염 {len(rejected)}개 제외, 유효 {len(kept)}개 유지."
+        )
+    return kept, rejected
+
+
+def _clean_output_artifacts(
+    output_dir: str,
+    manifest_path: str,
+    logger: Optional[Any] = None,
+) -> None:
+    """Remove previously built WAVs, manifest CSV, sources JSON, and audit CSV for --clean_build."""
+    removed_wavs = 0
+    if os.path.isdir(output_dir):
+        for fname in os.listdir(output_dir):
+            if fname.lower().endswith(".wav"):
+                os.remove(os.path.join(output_dir, fname))
+                removed_wavs += 1
+
+    for path in (
+        manifest_path,
+        _sources_json_path(manifest_path),
+        f"{os.path.splitext(manifest_path)[0]}.filtered_studio.csv",
+    ):
+        if os.path.exists(path):
+            os.remove(path)
+
+    if logger:
+        logger.info(
+            f"[Clean Build] 기존 오디오({removed_wavs}개 WAV) 및 매니페스트 초기화 완료. "
+            f"clip_001.wav부터 새로 생성합니다."
+        )
+
+
 def enrich_manifest_with_ocr(
     manifest_path: str = "data/field_manifest.csv",
     urls_file: Optional[str] = None,
@@ -1932,6 +2111,9 @@ def build_from_urls(
     max_high_freq_pct: float = 18.0,
     max_low_freq_pct: float = 10.5,
     prune_audio: bool = False,
+    clean_build: bool = False,
+    sanitize_text: bool = True,
+    min_korean_chars: int = 3,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
     """Batch-process regular YouTube, Shorts, and Playlist URLs into field WAVs & manifest."""
@@ -1940,6 +2122,9 @@ def build_from_urls(
 
     if not urls:
         raise ValueError("No valid URLs found to process.")
+
+    if clean_build:
+        _clean_output_artifacts(output_dir=output_dir, manifest_path=manifest_path, logger=logger)
 
     if ocr_subtitles and ocr_reader is None:
         ok, err_msg = check_ocr_dependencies()
@@ -2127,6 +2312,22 @@ def build_from_urls(
             frame_sampler=frame_sampler,
             logger=logger,
         )
+        if sanitize_text:
+            strip_repeated_video_watermarks(processed_clips, logger=logger)
+            for item in processed_clips:
+                if item.get("status") == "ocr_extracted":
+                    cleaned_ocr = clean_field_transcript(item.get("text", ""))
+                    bad_ocr, ocr_reason = is_non_speech_or_hallucinated(
+                        cleaned_ocr, min_korean_chars=min_korean_chars
+                    )
+                    if bad_ocr:
+                        logger.info(
+                            f"  [OCR 무효화 -> ASR 폴백] {item['rel_wav_path']} | reason={ocr_reason} | raw=\"{cleaned_ocr}\""
+                        )
+                        item["text"] = ""
+                        item["status"] = "needs_transcription"
+                    else:
+                        item["text"] = cleaned_ocr
 
     # 4. AI Draft Transcription for clips still lacking text
     if auto_transcribe:
@@ -2150,16 +2351,38 @@ def build_from_urls(
             if not item["text"]:
                 item["status"] = "needs_manual_text"
 
+    # 5. Clean tags, strip repeated channel watermarks, and drop non-speech / hallucination clips
     final_clips = processed_clips
+    auto_pruned_needed = False
+    if sanitize_text:
+        strip_repeated_video_watermarks(processed_clips, logger=logger)
+        has_auto_text = bool(auto_transcribe or ocr_subtitles)
+        sanitize_targets = (
+            processed_clips
+            if has_auto_text
+            else [it for it in processed_clips if str(it.get("text") or "").strip()]
+        )
+        kept_sanitized, rejected_sanitized = _apply_non_speech_filter(
+            items=sanitize_targets,
+            min_korean_chars=min_korean_chars,
+            logger=logger,
+        )
+        rejected_ids = {id(it) for it in rejected_sanitized}
+        final_clips = [it for it in processed_clips if id(it) not in rejected_ids]
+        if rejected_sanitized:
+            auto_pruned_needed = True
+
     if filter_radio_only:
-        final_clips, _ = _apply_radio_only_filter(
-            items=processed_clips,
+        final_clips, filtered_studio = _apply_radio_only_filter(
+            items=final_clips,
             manifest_path=manifest_path,
             min_radio_band_pct=min_radio_band_pct,
             max_high_freq_pct=max_high_freq_pct,
             max_low_freq_pct=max_low_freq_pct,
             logger=logger,
         )
+        if filtered_studio:
+            auto_pruned_needed = True
 
     manifest_entries = [
         {
@@ -2170,8 +2393,8 @@ def build_from_urls(
         for item in final_clips
     ]
     _write_field_manifest(manifest_path, manifest_entries)
-    _save_sources_metadata(manifest_path, processed_clips)
-    if prune_audio:
+    _save_sources_metadata(manifest_path, final_clips)
+    if prune_audio or auto_pruned_needed:
         prune_unused_field_audio(manifest_path=manifest_path, audio_dir=output_dir, logger=logger)
     logger.info(
         f"Manifest saved: {manifest_path} ({len(manifest_entries)} clip(s))."
@@ -2206,11 +2429,16 @@ def build_field_dataset(
     max_high_freq_pct: float = 18.0,
     max_low_freq_pct: float = 10.5,
     prune_audio: bool = False,
+    clean_build: bool = False,
+    min_korean_chars: int = 3,
     logger: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
     """Download, trim, optionally OCR / AI-draft-transcribe CSV clips, and build field_manifest.csv."""
     if logger is None:
         logger = setup_logger("build_field_dataset")
+
+    if clean_build:
+        _clean_output_artifacts(output_dir=output_dir, manifest_path=manifest_path, logger=logger)
 
     rows = load_clips_csv(input_csv)
     if not rows:
@@ -2541,6 +2769,17 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Physically delete unused .wav files in --output_dir not listed in --manifest_path",
     )
+    parser.add_argument(
+        "--clean_build",
+        action="store_true",
+        help="Clear existing field_audio/*.wav and field_manifest.csv before rebuilding from clip_001.wav",
+    )
+    parser.add_argument(
+        "--min_korean_chars",
+        type=int,
+        default=3,
+        help="Minimum valid Hangul syllables required after tag/watermark cleanup (default: 3)",
+    )
     return parser.parse_args()
 
 
@@ -2601,6 +2840,8 @@ def main() -> None:
                 max_high_freq_pct=args.max_high_freq_pct,
                 max_low_freq_pct=args.max_low_freq_pct,
                 prune_audio=args.prune_audio,
+                clean_build=args.clean_build,
+                min_korean_chars=args.min_korean_chars,
                 logger=logger,
             )
             return
@@ -2636,6 +2877,8 @@ def main() -> None:
                     max_high_freq_pct=args.max_high_freq_pct,
                     max_low_freq_pct=args.max_low_freq_pct,
                     prune_audio=args.prune_audio,
+                    clean_build=args.clean_build,
+                    min_korean_chars=args.min_korean_chars,
                     logger=logger,
                 )
                 return
@@ -2710,6 +2953,8 @@ def main() -> None:
             max_high_freq_pct=args.max_high_freq_pct,
             max_low_freq_pct=args.max_low_freq_pct,
             prune_audio=args.prune_audio,
+            clean_build=args.clean_build,
+            min_korean_chars=args.min_korean_chars,
             logger=logger,
         )
     except RuntimeError as err:

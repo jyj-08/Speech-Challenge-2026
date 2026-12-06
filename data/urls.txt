@@ -1,14 +1,2 @@
 # One YouTube, YouTube Shorts, or Playlist URL per line (lines starting with # are ignored)
-# Example regular video:
-# https://www.youtube.com/watch?v=VIDEO_ID
-# Example YouTube Shorts:
-# https://www.youtube.com/shorts/SHORTS_ID
-# Example YouTube Playlist:
-# https://www.youtube.com/playlist?list=PLAYLIST_ID
-https://youtube.com/playlist?list=PLd7SRIPNxbg0
-http://www.youtube.com/watch?v=6ZQ3ZgV1Mek
-http://www.youtube.com/watch?v=lEY5i_6gxds
-http://www.youtube.com/watch?v=lXGOdusOUkM
-http://www.youtube.com/watch?v=kwl4rtPJclA
-http://www.youtube.com/watch?v=PpGEZkiswL0
-https://youtu.be/lEY5i_6gxds?si=yCfHCakwn1o1-Vm6
+https://youtube.com/playlist?list=PLd7SRIPNxbg0&si=vAZlRO-UAwjkbRK_
