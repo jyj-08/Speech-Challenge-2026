@@ -1,0 +1,67 @@
+# Tactical Speech Recognition - Qwen3-ASR-1.7B Korean QLoRA Clean-only Control Configuration (Ablation Study)
+# Identical model, LoRA, seed, optimizer, batch, and epoch settings to config_qwen3_korean.yaml,
+# with audio augmentation (bandpass, noise, post-filter) completely disabled during training.
+
+experiment:
+  name: "tactical_qwen3_asr_korean_clean"
+  seed: 42
+
+model:
+  model_family: "qwen3_asr"
+  # Native transformers >= 5.0 HF checkpoint equivalent of Qwen/Qwen3-ASR-1.7B.
+  # Note: Passing "Qwen/Qwen3-ASR-1.7B" auto-maps to "Qwen/Qwen3-ASR-1.7B-hf" when qwen_asr is not installed.
+  model_id: "Qwen/Qwen3-ASR-1.7B-hf"
+  device: "auto" # "auto", "cuda", or "cpu"
+  use_4bit: true # 4-bit NF4 QLoRA for Colab T4 16GB VRAM compatibility
+  bnb_4bit_quant_type: "nf4"
+  bnb_4bit_compute_dtype: "auto" # "auto" selects float16 on T4, bfloat16 on Ampere+
+  language: "Korean"
+  task: "transcribe"
+
+dataset:
+  name: "kresnik/zeroth_korean"
+  subset: null
+  train_split: "train"
+  eval_split: "test[:200]"
+  sampling_rate: 16000
+
+audio:
+  enable_augmentation: false # Clean-only ablation control: preserve original 16kHz waveforms
+
+degradation:
+  enabled: false
+  min_snr_db: -5.0
+  max_snr_db: 10.0
+  central_freq: 1400.0
+  q: 0.707
+  noise_type: "mixed" # Retained for consistent SNR curve evaluation via eval_robustness.py
+  post_filter: true
+
+lora:
+  r: 8
+  lora_alpha: 16
+  target_modules:
+    - "q_proj"
+    - "v_proj"
+  lora_dropout: 0.05
+  bias: "none"
+
+training:
+  output_dir: "./checkpoints/tactical_qwen3_korean_clean"
+  init_adapter_dir: null
+  num_train_epochs: 2
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 8 # Effective batch size = 16
+  learning_rate: 0.0002
+  logging_steps: 5
+  fp16: true
+  gradient_checkpointing: true
+  skip_zero_shot: false
+
+evaluation:
+  metric: "cer" # "cer", "normalized_cer", "wer", or "all"
+  normalize_text: true
+  max_new_tokens: 256
+  repetition_penalty: 1.2
+  no_repeat_ngram_size: 3
+  tokens_per_second_cap: 8

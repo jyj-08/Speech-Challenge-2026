@@ -272,7 +272,7 @@ def run_pipeline(
     else:
         raw_eval_dataset = None
 
-    # 2. Apply tactical battlefield degradation (narrowband radio + Gaussian noise)
+    # 2. Apply tactical battlefield degradation (narrowband radio + noise) unless disabled
     if degradation_enabled:
         degrader = TacticalAudioDegrader(
             min_snr_db=min_snr_db,
@@ -281,6 +281,7 @@ def run_pipeline(
             q=q,
             noise_type=noise_type,
             post_filter=post_filter,
+            enable_augmentation=True,
         )
         tactical_train_dataset = degrader.transform_dataset(raw_train_dataset)
         tactical_eval_dataset = (
@@ -289,6 +290,10 @@ def run_pipeline(
             else tactical_train_dataset
         )
     else:
+        logger.info(
+            "Audio augmentation DISABLED (--no_augmentation / enable_augmentation=false): "
+            "preserving original clean 16kHz waveforms."
+        )
         tactical_train_dataset = raw_train_dataset
         tactical_eval_dataset = (
             raw_eval_dataset if raw_eval_dataset is not None else raw_train_dataset
@@ -625,7 +630,34 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Path to existing LoRA adapter checkpoint to initialize weights for continual fine-tuning (fresh optimizer/step state)",
     )
+    parser.add_argument(
+        "--no_augmentation",
+        action="store_true",
+        default=False,
+        help="Disable all audio augmentation (bandpass, AWGN/Pink noise, post-filter) to train Clean-only control model",
+    )
     return parser.parse_args()
+
+
+def resolve_augmentation_enabled(
+    cli_no_augmentation: bool,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Resolve whether audio degradation/augmentation should run from CLI flag and YAML config.
+
+    Priority:
+      1. CLI `--no_augmentation` forces False.
+      2. YAML `audio.enable_augmentation` and `degradation.enabled` must both allow augmentation.
+    """
+    if cli_no_augmentation:
+        return False
+    cfg_dict = cfg or {}
+    audio_cfg = cfg_dict.get("audio", {}) or {}
+    deg_cfg = cfg_dict.get("degradation", {}) or {}
+
+    audio_enabled = audio_cfg.get("enable_augmentation", True)
+    deg_enabled = deg_cfg.get("enabled", True)
+    return bool(audio_enabled) and bool(deg_enabled)
 
 
 if __name__ == "__main__":
@@ -664,7 +696,10 @@ if __name__ == "__main__":
     data_files = cli_args.data_files or dataset_cfg.get("data_files", None)
     sampling_rate = dataset_cfg.get("sampling_rate", 16000)
 
-    degradation_enabled = deg_cfg.get("enabled", True)
+    degradation_enabled = resolve_augmentation_enabled(
+        cli_no_augmentation=cli_args.no_augmentation,
+        cfg=cfg,
+    )
     min_snr_db = deg_cfg.get("min_snr_db", -5.0)
     max_snr_db = deg_cfg.get("max_snr_db", 0.0)
     central_freq = deg_cfg.get("central_freq", 1400.0)

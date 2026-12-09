@@ -23,6 +23,9 @@ dataset:
   eval_split: "test[:200]"
   sampling_rate: 16000
 
+audio:
+  enable_augmentation: true # Set false (or pass --no_augmentation) for Clean-only control ablation
+
 degradation:
   enabled: true
   min_snr_db: -5.0

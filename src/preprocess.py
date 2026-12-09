@@ -198,6 +198,7 @@ class TacticalAudioDegrader:
         q: float = 0.707,
         noise_type: str = "white",
         post_filter: bool = False,
+        enable_augmentation: bool = True,
     ):
         normalized_noise = str(noise_type or "white").strip().lower()
         if normalized_noise not in self.VALID_NOISE_TYPES:
@@ -210,6 +211,7 @@ class TacticalAudioDegrader:
         self.q = float(q)
         self.noise_type = normalized_noise
         self.post_filter = bool(post_filter)
+        self.enable_augmentation = bool(enable_augmentation)
         self.pipeline = Compose([
             AddGaussianSNR(min_snr_db=min_snr_db, max_snr_db=max_snr_db, p=1.0)
         ])
@@ -257,10 +259,15 @@ class TacticalAudioDegrader:
         return (audio_np + scaled_noise).astype(np.float32)
 
     def degrade_audio(self, audio_array: np.ndarray, sample_rate: int) -> np.ndarray:
-        """Apply tactical degradation to a single audio numpy array."""
-        narrowband_np = self._apply_bandpass(
-            np.asarray(audio_array, dtype=np.float32), sample_rate=sample_rate
-        )
+        """Apply tactical degradation to a single audio numpy array.
+
+        When `enable_augmentation=False`, returns a float32 copy of the clean waveform untouched.
+        """
+        clean_np = np.asarray(audio_array, dtype=np.float32)
+        if not self.enable_augmentation:
+            return clean_np.copy()
+
+        narrowband_np = self._apply_bandpass(clean_np, sample_rate=sample_rate)
         noisy_audio = self.mix_noise(narrowband_np, sample_rate=sample_rate)
         if self.post_filter:
             noisy_audio = self._apply_bandpass(noisy_audio, sample_rate=sample_rate)
