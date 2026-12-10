@@ -631,8 +631,82 @@
         </section>
 
         <section id="examples">
-            <h2>실제 추론 사례 (Custom_WAV Examples)</h2>
-            <p><code>src/eval_robustness.py --mode custom</code>으로 실제 전장 무전 클립을 추론한 결과입니다.</p>
+            <h2>오디오 청취 비교 및 추론 사례 (Audio Demo &amp; Examples)</h2>
+            <p>합성 전술 노이즈(Stage 1 AWGN vs Stage 2 Pink + Post-filter)의 음향 차이와 실제 전장 무전 오디오(<code>Custom_WAV</code>)를 직접 재생하며 비교할 수 있습니다.</p>
+
+            <!-- Synthetic Noise Comparison Card -->
+            <div class="example-box">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+                    <h3 style="margin: 0;">합성 노이즈 단계별 음향 비교 (0dB SNR)</h3>
+                    <span class="badge">kresnik/zeroth_korean test[0]</span>
+                </div>
+                <p style="margin: 0; font-size: 0.95rem; color: var(--secondary);">
+                    <strong>원본 문장:</strong> 몬터규는 자녀들이 사랑을 제대로 못 받고 크면 매우 심각한 결과가 초래된다는 결론을 내렸습니다
+                </p>
+                <div class="tech-grid" style="margin-top: 5px;">
+                    <div class="tech-card" style="background: white;">
+                        <span class="badge" style="background-color: #e2e8f0; color: #334155;">Clean</span>
+                        <h4 style="margin: 10px 0 6px 0; font-size: 1rem;">원본 깨끗한 음성</h4>
+                        <p style="margin: 0 0 10px 0; font-size: 0.85rem; color: var(--text-muted);">16kHz 원본 (무증강)</p>
+                        <audio controls preload="metadata" style="width: 100%;" src="assets/audio/sample_clean.wav">
+                            브라우저가 오디오 재생을 지원하지 않습니다.
+                        </audio>
+                    </div>
+                    <div class="tech-card" style="background: white;">
+                        <span class="badge" style="background-color: #fce7f3; color: #be185d;">Stage 1</span>
+                        <h4 style="margin: 10px 0 6px 0; font-size: 1rem;">Bandpass + AWGN (0dB)</h4>
+                        <p style="margin: 0 0 10px 0; font-size: 0.85rem; color: var(--text-muted);">300~2,500Hz 필터 + 백색잡음</p>
+                        <audio controls preload="metadata" style="width: 100%;" src="assets/audio/sample_synth_awgn.wav">
+                            브라우저가 오디오 재생을 지원하지 않습니다.
+                        </audio>
+                    </div>
+                    <div class="tech-card" style="background: white;">
+                        <span class="badge" style="background-color: #fef08a; color: #854d0e;">Stage 2</span>
+                        <h4 style="margin: 10px 0 6px 0; font-size: 1rem;">Pink Noise (0dB) + Post-filter</h4>
+                        <p style="margin: 0 0 10px 0; font-size: 0.85rem; color: var(--text-muted);">1/f Pink 잡음 + 후단 Bandpass 재필터링</p>
+                        <audio controls preload="metadata" style="width: 100%;" src="assets/audio/sample_synth_pink.wav">
+                            브라우저가 오디오 재생을 지원하지 않습니다.
+                        </audio>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Real Battlefield Clip 1 Audio Card -->
+            <div class="example-box">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+                    <h3 style="margin: 0;">실제 전장 무전 클립 청취 및 추론 비교 (wav 1)</h3>
+                    <span class="badge">Custom_WAV [1] · clip_001.wav</span>
+                </div>
+
+                <div style="background: white; padding: 15px 20px; border-radius: 8px; border: 1px solid var(--border);">
+                    <audio controls preload="metadata" style="width: 100%;" src="assets/audio/field_clip_01.wav">
+                        브라우저가 오디오 재생을 지원하지 않습니다.
+                    </audio>
+                </div>
+
+                <div class="transcript-compare">
+                    <div class="transcript-item">
+                        <strong>Ground Truth (정답)</strong>
+                        <p>통제 01 공격준비 끝 그대들이 있기에 중대장이 항상 행복합니다 강호중대 파이팅</p>
+                    </div>
+                    <div class="transcript-item">
+                        <strong>Base (Zero-shot) 예측</strong>
+                        <p><span class="error-text">동지에 보이시오라 준비됐나</span> <span class="error-text">기도들이 밑기에 준비상태로</span> 항상 <span class="error-text">보관합니다</span> <span class="error-text">나오지 말지</span></p>
+                        <span style="font-size: 0.85rem; color: #64748b;">* '항상 행복합니다'를 '항상 보관합니다'로 오인식</span>
+                    </div>
+                </div>
+                <div class="transcript-compare"
+                    style="grid-template-columns: 1fr; background: #f0fdf4; border: 1px solid #bbf7d0;">
+                    <div class="transcript-item">
+                        <strong style="color: #166534;">Tactical Qwen3-ASR (LoRA) 예측</strong>
+                        <p><span style="color: #ea580c; text-decoration: underline;">어우씨 어우씨 어우씨 어우씨 어우씨 기자들이 집기에 준비상황이</span> <strong>항상 행복합니다</strong> <span style="color: #ea580c; text-decoration: underline;">나오시죠 아직</span></p>
+                        <span style="font-size: 0.85rem; color: #166534;">* 핵심 어절 '항상 행복합니다' 복원 (전반부 포성 구간 반복은 환각 억제 디코딩 적용 대상)</span>
+                    </div>
+                </div>
+                <p style="margin: 0; font-size: 0.82rem; color: var(--text-muted); text-align: right;">
+                    ※ 출처: KFN 국방TV (비영리 학술 연구·성능 평가 목적 인용)
+                </p>
+            </div>
 
             <!-- Sample 1 -->
             <div class="example-box">
