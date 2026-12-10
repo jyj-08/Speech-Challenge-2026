@@ -5,7 +5,7 @@
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Tactical Whisper - Speech Recognition Challenge 2026</title>
+    <title>Tactical Qwen3-ASR - Speech Recognition Challenge 2026</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700;800&display=swap"
@@ -280,114 +280,177 @@
 
     <header>
         <nav>
-            <h1>Tactical Whisper</h1>
+            <h1>Tactical Qwen3-ASR</h1>
             <ul>
                 <li><a href="#overview">개요</a></li>
                 <li><a href="#task">과제 정의</a></li>
                 <li><a href="#dataset">데이터셋</a></li>
+                <li><a href="#domain-realism">도메인 분석</a></li>
                 <li><a href="#evaluation">평가 방법</a></li>
-                <li><a href="#leaderboard">리더보드</a></li>
-                <li><a href="#participation">참가 방법</a></li>
-                <li><a href="#sample-data">샘플 데이터</a></li>
+                <li><a href="#leaderboard">실험 결과</a></li>
+                <li><a href="#examples">추론 사례</a></li>
                 <li><a href="#references">참고 자료</a></li>
             </ul>
         </nav>
     </header>
 
     <div class="hero">
-        <h2>Tactical Whisper Challenge 2026</h2>
-        <p>전장 소음(Tactical Noise) 및 주파수 대역 제한 환경에서도 높은 정확도를 보장하는 파라미터 효율적 음성 인식(ASR) 시스템 구축</p>
+        <h2>Tactical Qwen3-ASR — Speech Recognition Challenge 2026</h2>
+        <p><code>Qwen/Qwen3-ASR-1.7B-hf</code> + 4-bit QLoRA 기반, 대역폭 제한(300~2,500Hz 음성 대역)과 전장 소음이 결합된 한국어 전술 무전 환경에서의 음성 인식 강건성 확보 프로젝트</p>
     </div>
 
     <div class="container">
 
         <section id="overview">
             <h2>개요 (Overview)</h2>
-            <p>스튜디오에서 녹음된 깨끗한 음성과 달리, 실제 작전 환경의 무전 통신은 극심한 주파수 컷오프와 배경 노이즈(바람, 엔진 소리, 백색 소음 등)가 섞여 있어 기존 음성 인식 모델의 성능을
-                크게 저하시킵니다.</p>
-            <p>본 프로젝트는 대규모 언어 모델인 <code>openai/whisper-small</code>을 기반으로, <strong>LoRA (Low-Rank Adaptation)</strong>
-                기법을 활용하여 전장 통신 환경에 특화된 강건한(Robust) 모델을 적은 연산량으로 파인튜닝하는 파이프라인을 제안합니다.</p>
+            <p>실제 작전 환경의 무전 통신은 협대역 채널에 의한 주파수 제한과 엔진·포성·정전기 잡음이 섞여 있어, 깨끗한 낭독체로 학습된 음성 인식 모델의 성능을 크게 저하시킵니다.</p>
+            <p>본 프로젝트는 Speech-LLM 계열 백본인 <code>Qwen/Qwen3-ASR-1.7B-hf</code>를 <strong>4-bit NF4 QLoRA</strong>(<code>bitsandbytes</code>, Double Quantization, 연산 dtype <code>auto</code>: GPU가 지원하면 <code>bfloat16</code>, 아니면 <code>float16</code>)로 로드하고, <code>q_proj</code>·<code>v_proj</code>에만 LoRA 어댑터(<code>r=8</code>, <code>lora_alpha=16</code>, <code>dropout=0.05</code>)를 부착해 한국어 전술 무전 환경에 특화된 모델을 적은 연산량으로 파인튜닝합니다.</p>
+            <div class="tech-grid">
+                <div class="tech-card">
+                    <span class="badge">백본</span>
+                    <h3 style="margin-top: 15px; font-size: 1.1rem;">Qwen3-ASR 1.7B (HF native)</h3>
+                    <p style="font-size: 0.95rem;"><code>transformers&gt;=5.0.0</code>의 <code>Qwen3ASRForConditionalGeneration</code> 사용, 언어 <code>Korean</code>, 태스크 <code>transcribe</code></p>
+                </div>
+                <div class="tech-card">
+                    <span class="badge">학습 설정</span>
+                    <h3 style="margin-top: 15px; font-size: 1.1rem;">Stage 1 기본 학습</h3>
+                    <p style="font-size: 0.95rem;"><code>epochs=2</code>, <code>batch=2</code> × <code>grad_accum=8</code>(실효 16), <code>lr=2e-4</code>, <code>seed=42</code>, <code>fp16</code>, Gradient Checkpointing</p>
+                </div>
+                <div class="tech-card">
+                    <span class="badge">실행 환경</span>
+                    <h3 style="margin-top: 15px; font-size: 1.1rem;">Google Colab (T4 GPU)</h3>
+                    <p style="font-size: 0.95rem;"><code>notebooks/run_on_colab.ipynb</code>에서 학습·평가를 순차 실행하고 체크포인트를 Google Drive에 저장</p>
+                </div>
+            </div>
         </section>
 
         <section id="task">
             <h2>과제 정의 (Task)</h2>
-            <p>야전 환경을 시뮬레이션하기 위해 다음과 같은 물리적 신호 열화(Signal Degradation) 제약을 정의하고 이를 극복합니다.</p>
+            <p>야전 무전 환경을 시뮬레이션하기 위해 <code>src/preprocess.py</code>의 <code>TacticalAudioDegrader</code>로 다음 신호 열화를 온더플라이 적용하고, 이를 극복하는 모델을 학습합니다.</p>
             <div class="tech-grid">
                 <div class="tech-card">
                     <span class="badge">제약 1</span>
-                    <h3>주파수 대역폭 제한 (Bandpass)</h3>
-                    <p>군용 무전기 및 협대역 통신의 특성을 반영하여 오디오 신호의 주파수를 <strong>300Hz ~ 2,500Hz</strong>로 강제 컷오프(Cut-off)합니다. 이로
-                        인해 마찰음(ㅅ, ㅆ, ㅍ) 등의 구분이 극도로 어려워집니다.</p>
+                    <h3>협대역 무전 필터 (Bandpass)</h3>
+                    <p><code>torchaudio.functional.bandpass_biquad(central_freq=1400.0, Q=0.707)</code>로 300~2,500Hz 음성 대역 중심의 협대역 무전 채널을 모사합니다. 고주파 마찰음(ㅅ, ㅆ, ㅊ 등)의 구분이 어려워집니다.</p>
                 </div>
                 <div class="tech-card">
                     <span class="badge">제약 2</span>
                     <h3>신호 대 잡음비 (SNR) 저하</h3>
-                    <p>Gaussian White Noise 및 야외 환경 소음을 합성하여 음성 신호의 <strong>SNR(Signal-to-Noise Ratio)을 -5dB에서 10dB
-                            사이</strong>로 무작위 변조합니다.</p>
+                    <p>잡음을 합성해 SNR을 <strong>-5dB ~ 10dB</strong>(<code>min_snr_db=-5.0</code>, <code>max_snr_db=10.0</code>) 사이에서 무작위로 설정합니다.</p>
                 </div>
             </div>
         </section>
 
         <section id="dataset">
-            <h2>데이터셋 및 증강 (Dataset & Augmentation)</h2>
-            <p>방대한 오디오 파일을 로컬에 저장하는 대신, Hugging Face <code>datasets</code> 라이브러리의 Lazy-loading 방식과
-                <code>audiomentations</code>를 결합한 <strong>온더플라이(On-the-fly) 데이터 증강 기법</strong>을 사용합니다. 이를 통해 스토리지 용량을
-                절약할 뿐만 아니라, 매 에폭(Epoch)마다 동일한 음성 파일에 새로운 노이즈 패턴을 덧씌워 모델이 무한한 변형을 학습하게 합니다.</p>
+            <h2>데이터셋 및 증강 (Dataset &amp; Augmentation)</h2>
+            <p>Hugging Face <code>datasets</code>로 데이터를 불러오고, 학습 시 <strong>온더플라이(On-the-fly) 전술 노이즈 증강</strong>을 적용합니다. 학습 데이터와 외부 평가 데이터는 완전히 분리되어 있습니다.</p>
 
             <ul style="margin-bottom: 25px;">
-                <li><strong>원본 음성 데이터:</strong> LibriSpeech <code>train.100</code> (약 100시간 분량의 고품질 영어 낭독 음성)</li>
+                <li><strong>학습 데이터:</strong> <code>kresnik/zeroth_korean</code> <code>train</code> 스플릿 (한국어 낭독 음성, 16kHz), 학습 중 평가는 <code>test[:200]</code></li>
+                <li><strong>외부 평가 데이터 (OOD):</strong> 유튜브 전차·헬기·전투기 무전 교신 영상에서 추출하고 사람이 직접 검수한 <strong>17개 클립</strong>(<code>data/field_manifest.csv</code>, <code>Custom_WAV</code>). <strong>학습에는 일절 사용하지 않으며</strong>, 순수 외부 평가와 스펙트럼 비교 기준으로만 활용합니다.</li>
             </ul>
 
             <div class="tech-grid">
                 <div class="tech-card">
-                    <span class="badge" style="background-color: #fce7f3; color: #be185d;">증강 기법 1</span>
-                    <h3 style="margin-top: 15px; font-size: 1.1rem; margin-bottom: 10px;">대역폭 제한 (BandPassFilter)</h3>
-                    <code>(min_freq=300, max_freq=2500, p=1.0)</code>
-                    <p style="margin-top: 15px; font-size: 0.95rem;">모든 훈련 데이터에 100% 확률로 적용됩니다. 무전기 통신 스펙을 물리적으로 모사하여
-                        300Hz 미만의 저음역대와 2,500Hz 초과의 고음역대를 잘라냅니다. 이로 인해 마찰음(f, s, th 등)의 주요 주파수 정보가 손실되며, 모델은 손상된 발음 속에서도
-                        전후 문맥을 추론하도록 강제됩니다.</p>
+                    <span class="badge" style="background-color: #fce7f3; color: #be185d;">Stage 1</span>
+                    <h3 style="margin-top: 15px; font-size: 1.1rem; margin-bottom: 10px;">Bandpass + AWGN</h3>
+                    <code>noise_type="white"</code>
+                    <p style="margin-top: 15px; font-size: 0.95rem;">Bandpass 필터 후 가우시안 백색잡음(<code>AddGaussianSNR</code>)을 합성합니다. 체크포인트: <code>tactical_qwen3_korean</code></p>
                 </div>
                 <div class="tech-card">
-                    <span class="badge" style="background-color: #fef08a; color: #854d0e;">증강 기법 2</span>
-                    <h3 style="margin-top: 15px; font-size: 1.1rem; margin-bottom: 10px;">전장 소음 합성 (BackgroundNoise)
-                    </h3>
-                    <code>(snr_in_db=Uniform(-5, 10), p=0.8)</code>
-                    <p style="margin-top: 15px; font-size: 0.95rem;">80%의 확률로 백색 소음(White Noise) 및 야전 환경음을 합성합니다. 신호 대
-                        잡음비(SNR)를 음성보다 소음이 더 큰 <strong>-5dB</strong>부터 비교적 깨끗한 <strong>10dB</strong> 사이로 무작위 배정하여, 다양한
-                        노이즈 강도에 대한 모델의 범용적인 강건성(Robustness)을 확보합니다.</p>
+                    <span class="badge" style="background-color: #fef08a; color: #854d0e;">Stage 2</span>
+                    <h3 style="margin-top: 15px; font-size: 1.1rem; margin-bottom: 10px;">Pink Noise + Post-filter</h3>
+                    <code>noise_type="mixed"</code>, <code>post_filter=true</code>
+                    <p style="margin-top: 15px; font-size: 0.95rem;">1/f Pink Noise(0.7) + White Noise(0.3) 혼합 잡음을 섞은 뒤, 같은 Bandpass를 한 번 더 통과시켜 고주파 감쇠를 재현합니다. Stage 1 가중치를 <code>--init_adapter_dir</code>로 이어받아 <code>lr=5e-5</code>, 2에폭 추가 학습합니다. 체크포인트: <code>tactical_qwen3_korean_stage2</code></p>
+                </div>
+                <div class="tech-card">
+                    <span class="badge" style="background-color: #e2e8f0; color: #334155;">대조군</span>
+                    <h3 style="margin-top: 15px; font-size: 1.1rem; margin-bottom: 10px;">Clean-only (무증강)</h3>
+                    <code>--no_augmentation</code>
+                    <p style="margin-top: 15px; font-size: 0.95rem;">증강을 완전히 끄고 원본 파형으로 학습합니다. 나머지 하이퍼파라미터는 Stage 1과 동일합니다(<code>configs/config_qwen3_korean_clean.yaml</code>). 체크포인트: <code>tactical_qwen3_korean_clean</code></p>
+                </div>
+            </div>
+        </section>
+
+        <section id="domain-realism">
+            <h2>도메인 물리적 유사도 분석 (Domain Realism)</h2>
+            <p><code>src/analyze_domain_realism.py</code>로 Clean Speech(<code>zeroth_korean</code>), 합성 전술 오디오, 실제 전장 무전 오디오(<code>data/field_manifest.csv</code>)의 Welch PSD와 Mel-Spectrum 분포를 비교했습니다. 아래 수치는 실제 전장 오디오와의 유사도입니다.</p>
+            <table>
+                <thead>
+                    <tr>
+                        <th>비교 지표</th>
+                        <th>Clean → Real</th>
+                        <th>Synthetic → Real</th>
+                        <th>변화</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td>Welch PSD Cosine Similarity ▲</td>
+                        <td>0.7205</td>
+                        <td><strong>0.7801</strong></td>
+                        <td style="color: #16a34a; font-weight: bold;">+0.0596</td>
+                    </tr>
+                    <tr>
+                        <td>Welch PSD JSD ▼</td>
+                        <td>0.1790</td>
+                        <td><strong>0.1459</strong></td>
+                        <td style="color: #16a34a; font-weight: bold;">감소</td>
+                    </tr>
+                    <tr>
+                        <td>Mel-Spectrum Cosine Similarity ▲</td>
+                        <td>0.7626</td>
+                        <td><strong>0.8247</strong></td>
+                        <td style="color: #16a34a; font-weight: bold;">+0.0622</td>
+                    </tr>
+                    <tr>
+                        <td>Mel-Spectrum JSD ▼</td>
+                        <td>0.1556</td>
+                        <td><strong>0.1298</strong></td>
+                        <td style="color: #16a34a; font-weight: bold;">감소</td>
+                    </tr>
+                </tbody>
+            </table>
+            <div class="tech-grid" style="margin-top: 30px;">
+                <div class="tech-card">
+                    <span class="badge" style="background-color: #dcfce7; color: #166534;">유사도 향상</span>
+                    <h3 style="margin-top: 15px; font-size: 1.1rem;">핵심 음성 대역 모사 성공</h3>
+                    <p style="font-size: 0.95rem;">합성 전술 오디오는 Clean 대비 PSD·Mel 두 지표 모두에서 실제 전장 분포에 더 가까워졌습니다. 협대역 필터가 무전 채널의 음성 에너지 구조를 유효하게 재현함을 의미합니다.</p>
+                </div>
+                <div class="tech-card">
+                    <span class="badge" style="background-color: #fee2e2; color: #991b1b;">편차</span>
+                    <h3 style="margin-top: 15px; font-size: 1.1rem;">Spectral Centroid 차이</h3>
+                    <p style="font-size: 0.95rem;">Synthetic <strong>3,167.4 Hz</strong> vs Real <strong>1,708.2 Hz</strong>. AWGN은 전 대역에 평탄한 에너지를 더하므로 3kHz 이상 고주파 에너지가 실제 무전보다 높게 남습니다. 이 결과가 Stage 2의 Pink Noise + 후단 재필터링 도입 근거가 되었습니다.</p>
                 </div>
             </div>
         </section>
 
         <section id="evaluation">
             <h2>평가 방법 (Evaluation Metrics)</h2>
-            <p>극단적인 잡음 환경에서의 인식 성능을 다각도로 분석하기 위해 <strong>WER (단어 오류율)</strong>과 <strong>CER (문자 오류율)</strong> 두 가지 표준
-                지표를 종합적으로 사용합니다. 두 수치 모두 \(0\)에 가까울수록(낮을수록) 모델의 정확도가 높음을 의미합니다.</p>
+            <p>한국어는 조사가 붙고 띄어쓰기가 유동적이어서 단어 단위 WER이 실제 인식 품질보다 과도하게 나빠질 수 있습니다. 따라서 <strong>CER(문자 오류율)을 주 지표</strong>로 사용하고, 공백·문장부호를 제거한 <strong>NormCER</strong>(<code>normalize_for_cer</code>)과 <strong>WER</strong>을 함께 보고합니다. 세 지표 모두 \(0\)에 가까울수록 정확하며, 삽입 오류가 많으면 100%를 넘을 수 있습니다.</p>
 
             <div class="tech-grid" style="align-items: stretch;">
                 <!-- WER Card -->
                 <div class="tech-card"
                     style="border-top: 4px solid var(--primary); display: flex; flex-direction: column;">
                     <h3 style="margin-top: 0; font-size: 1.2rem;">1. WER (Word Error Rate)</h3>
-                    <p style="font-size: 0.95rem;">단어 단위의 오류율을 측정합니다. 음성 인식 시스템이 전장 통신의 문맥적 의미를 얼마나 정확하게 전달했는지 평가하는 핵심
-                        지표입니다.</p>
+                    <p style="font-size: 0.95rem;">어절(띄어쓰기) 단위 오류율입니다. 무전 메시지의 의미 전달 정도를 보는 보조 지표입니다.</p>
                     <div
                         style="background: white; padding: 15px; border-radius: 8px; border: 1px solid var(--border); margin: 15px 0; text-align: center; overflow-x: auto;">
                         $$ WER = \frac{S_w + D_w + I_w}{N_w} \times 100 $$
                     </div>
                     <ul style="font-size: 0.9rem; margin-bottom: 0; flex-grow: 1;">
-                        <li>\( S_w \) (Substitution): 다른 단어로 잘못 인식한 횟수</li>
-                        <li>\( D_w \) (Deletion): 단어를 누락한 횟수</li>
-                        <li>\( I_w \) (Insertion): 없는 단어를 추가한 횟수</li>
-                        <li>\( N_w \): 정답(Reference) 문장의 총 <strong>단어 수</strong></li>
+                        <li>\( S_w \) (Substitution): 다른 어절로 잘못 인식한 횟수</li>
+                        <li>\( D_w \) (Deletion): 어절을 누락한 횟수</li>
+                        <li>\( I_w \) (Insertion): 없는 어절을 추가한 횟수</li>
+                        <li>\( N_w \): 정답(Reference) 문장의 총 <strong>어절 수</strong></li>
                     </ul>
                 </div>
 
                 <!-- CER Card -->
                 <div class="tech-card" style="border-top: 4px solid #10b981; display: flex; flex-direction: column;">
-                    <h3 style="margin-top: 0; font-size: 1.2rem;">2. CER (Character Error Rate)</h3>
-                    <p style="font-size: 0.95rem;">문자(알파벳) 단위의 오류율을 측정합니다. 심한 잡음으로 인해 단어가 완전히 틀렸더라도, 철자의 일부(접사, 형태소 등)를
-                        얼마나 근접하게 포착했는지 세밀하게 평가합니다.</p>
+                    <h3 style="margin-top: 0; font-size: 1.2rem;">2. CER (Character Error Rate) — 주 지표</h3>
+                    <p style="font-size: 0.95rem;">한글 음절(문자) 단위 오류율입니다. NormCER은 같은 식을 공백·문장부호를 제거한 문자열에 적용해 띄어쓰기 차이를 배제합니다.</p>
                     <div
                         style="background: white; padding: 15px; border-radius: 8px; border: 1px solid var(--border); margin: 15px 0; text-align: center; overflow-x: auto;">
                         $$ CER = \frac{S_c + D_c + I_c}{N_c} \times 100 $$
@@ -403,66 +466,143 @@
         </section>
 
         <section id="baseline">
-            <h2>베이스라인 (Baseline)</h2>
-            <p>파인튜닝의 효과를 입증하기 위한 비교군은 어떠한 노이즈 학습도 거치지 않은 사전 학습 모델입니다.</p>
+            <h2>베이스라인 및 디코딩 제어 (Baseline &amp; Decoding)</h2>
+            <p>비교 기준은 노이즈 학습을 거치지 않은 사전학습 모델의 Zero-shot 추론입니다.</p>
             <ul>
-                <li><strong>모델:</strong> <code>openai/whisper-small</code></li>
-                <li><strong>환경:</strong> Zero-shot Inference (전장 노이즈 데이터셋 테스트)</li>
-                <li><strong>한계점:</strong> 노이즈를 사람의 목소리로 착각하여 할루시네이션(Hallucination)을 발생시키거나, 잘린 주파수로 인해 특정 자음을 완전히 다르게
-                    인식하는 현상이 관찰됩니다.</li>
+                <li><strong>모델:</strong> <code>Qwen/Qwen3-ASR-1.7B-hf</code> (Zero-shot)</li>
+                <li><strong>한계점:</strong> 극저 SNR 구간에서 자기회귀 디코더가 같은 어절을 반복 생성하는 환각 루프(Repetition Loop)가 발생해, 삽입 오류로 CER이 100%를 넘을 수 있습니다.</li>
+                <li><strong>환각 억제 디코딩 (<code>src/eval_metrics.py</code>):</strong> <code>repetition_penalty=1.2</code>, <code>no_repeat_ngram_size=3</code>, 오디오 길이 비례 동적 상한 <code>min(max_new_tokens=256, max(16, int(duration_sec × 8)))</code></li>
             </ul>
         </section>
 
         <section id="leaderboard">
+            <h2>실험 결과 (Results)</h2>
 
-            <h2>리더보드 (Leaderboard)</h2>
-            <p>파라미터 효율적 미세조정(PEFT)을 거친 최적의 <code>lora-r8-qv</code> 모델이 극단적 잡음 환경에서 원본 모델 대비 <strong>약 26.5%p의 인식률
-                    향상</strong>을 달성했음을 확인했습니다. 전체 실험 결과는 다음과 같습니다.</p>
+            <h3>표 1. 디코딩 환각 억제 전후 비교 (<code>Custom_WAV</code> 17클립, Stage 1)</h3>
             <table>
                 <thead>
                     <tr>
-                        <th>순위</th>
-                        <th>모델명 (Model Name)</th>
-                        <th>아키텍처 구성 (Approach)</th>
-                        <th>WER (%) ▼</th>
+                        <th>디코딩 조건</th>
+                        <th>Base CER ▼</th>
+                        <th>LoRA CER ▼</th>
+                        <th>Δ CER</th>
+                        <th>Base WER ▼</th>
+                        <th>LoRA WER ▼</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr style="background-color: #fef2f2;">
+                        <td>기본 디코딩</td>
+                        <td>111.96%</td>
+                        <td style="color: #ef4444; font-weight: bold;">146.41%</td>
+                        <td>+34.45%p</td>
+                        <td>97.19%</td>
+                        <td style="color: #ef4444; font-weight: bold;">179.21%</td>
+                    </tr>
+                    <tr style="background-color: #f0fdf4;">
+                        <td><strong>환각 억제 적용</strong></td>
+                        <td><strong>76.24%</strong></td>
+                        <td><strong>77.35%</strong></td>
+                        <td>+1.12%p</td>
+                        <td>100.56%</td>
+                        <td><strong>96.63%</strong></td>
+                    </tr>
+                </tbody>
+            </table>
+
+            <h3>표 2. 절제 실험 (Ablation Study) — <code>Custom_WAV</code>, 동일 환각 억제 조건</h3>
+            <table>
+                <thead>
+                    <tr>
+                        <th>모델</th>
+                        <th>학습 데이터 구성</th>
                         <th>CER (%) ▼</th>
+                        <th>NormCER (%) ▼</th>
+                        <th>WER (%) ▼</th>
                     </tr>
                 </thead>
                 <tbody>
                     <tr style="background-color: #f0fdf4;">
-                        <td><span style="font-size: 1.2rem;">🥇</span> 1</td>
-                        <td><strong>Tactical Whisper (Ours)</strong></td>
-                        <td>LoRA r=8 (q_proj, v_proj)</td>
-                        <td><strong>44.23%</strong></td>
-                        <td><strong>32.42%</strong></td>
-                    </tr>
-                    <tr>
-                        <td>2</td>
-                        <td>Tactical Whisper (r=32)</td>
-                        <td>LoRA r=32 (q_proj, v_proj)</td>
-                        <td>49.56%</td>
-                        <td>42.99%</td>
-                    </tr>
-                    <tr>
-                        <td>3</td>
-                        <td>Whisper Small</td>
-                        <td>Zero-shot Baseline</td>
-                        <td>70.72%</td>
-                        <td>38.50%</td>
+                        <td><strong>Base (Zero-shot)</strong></td>
+                        <td>-</td>
+                        <td><strong>76.24%</strong></td>
+                        <td><strong>83.48%</strong></td>
+                        <td>100.56%</td>
                     </tr>
                     <tr style="background-color: #fef2f2;">
-                        <td>4</td>
-                        <td>Tactical Whisper (All Attn)</td>
-                        <td>LoRA r=8 (All Attention)</td>
-                        <td style="color: #ef4444; font-weight: bold;">331.56%</td>
-                        <td style="color: #ef4444; font-weight: bold;">306.65%</td>
+                        <td>Clean-only LoRA<br><code>tactical_qwen3_korean_clean</code></td>
+                        <td>무증강</td>
+                        <td style="color: #ef4444; font-weight: bold;">114.19% (+37.96%p)</td>
+                        <td style="color: #ef4444; font-weight: bold;">128.76%</td>
+                        <td style="color: #ef4444; font-weight: bold;">132.58%</td>
+                    </tr>
+                    <tr>
+                        <td>Stage 1 LoRA<br><code>tactical_qwen3_korean</code></td>
+                        <td>Bandpass + AWGN</td>
+                        <td>77.35% (+1.12%p)</td>
+                        <td>88.41%</td>
+                        <td><strong>96.63%</strong></td>
+                    </tr>
+                    <tr>
+                        <td>Stage 2 LoRA<br><code>tactical_qwen3_korean_stage2</code></td>
+                        <td>Pink + Post-filter</td>
+                        <td>80.06% (+3.83%p)</td>
+                        <td>92.49%</td>
+                        <td>102.25%</td>
                     </tr>
                 </tbody>
             </table>
+            <p style="font-size: 0.9rem; color: var(--secondary);">※ 괄호 안 수치는 Base 대비 CER 변화량입니다.</p>
+
+            <h3>표 3. Clean-only LoRA의 합성 SNR 구간별 CER (<code>zeroth_korean test[:200]</code>)</h3>
+            <table>
+                <thead>
+                    <tr>
+                        <th>조건</th>
+                        <th>Base CER</th>
+                        <th>Clean-only LoRA CER</th>
+                        <th>Δ</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td>Clean</td>
+                        <td>7.62%</td>
+                        <td>3.60%</td>
+                        <td style="color: #16a34a; font-weight: bold;">-4.01%p</td>
+                    </tr>
+                    <tr>
+                        <td>10dB</td>
+                        <td>10.06%</td>
+                        <td>7.17%</td>
+                        <td style="color: #16a34a;">-2.89%p*</td>
+                    </tr>
+                    <tr>
+                        <td>5dB</td>
+                        <td>13.32%</td>
+                        <td>10.08%</td>
+                        <td style="color: #16a34a;">-3.24%p*</td>
+                    </tr>
+                    <tr>
+                        <td>0dB</td>
+                        <td>22.53%</td>
+                        <td>21.14%</td>
+                        <td style="color: #16a34a;">-1.39%p*</td>
+                    </tr>
+                    <tr style="background-color: #fef2f2;">
+                        <td><strong>-5dB</strong></td>
+                        <td>50.18%</td>
+                        <td style="color: #ef4444; font-weight: bold;">55.99%</td>
+                        <td style="color: #ef4444; font-weight: bold;">+5.81%p (붕괴)</td>
+                    </tr>
+                </tbody>
+            </table>
+            <p style="font-size: 0.9rem; color: var(--secondary);">* 표에 표기된 반올림 값으로 계산한 차이입니다. 무증강 학습은 깨끗한 음성에서는 성능이 오르지만, 잡음이 음성보다 큰 -5dB에서는 Base보다 나빠집니다.</p>
         </section>
+
         <section id="analysis">
-            <h2>성능 분석 및 시각화 (Analysis & Chart)</h2>
-            <p>각 모델의 단어 오류율(WER)과 문자 오류율(CER)을 시각화하고, 파인튜닝 결과에 대한 주요 인사이트를 도출했습니다.</p>
+            <h2>성능 분석 및 시각화 (Analysis &amp; Chart)</h2>
+            <p><code>Custom_WAV</code> 17클립에서 4개 모델(동일 환각 억제 디코딩 조건)의 CER과 WER을 비교하고, 주요 인사이트를 정리했습니다.</p>
 
             <!-- 차트 컨테이너 -->
             <div
@@ -474,61 +614,50 @@
             <div class="tech-grid" style="margin-top: 40px;">
                 <div class="tech-card">
                     <span class="badge" style="background-color: #dbeafe; color: #1e40af;">Insight 1</span>
-                    <h3 style="margin-top: 15px;">최적의 파라미터 효율성</h3>
-                    <p><strong>LoRA r=8 (q, v)</strong> 구성은 Baseline 대비 WER을 <strong>약 26.5%p 감소</strong>시켰습니다. 모델 전체를
-                        학습하지 않고 핵심 어텐션 Bottleneck인 Query와 Value 프로젝션만 가볍게 튜닝하는 전략이 극단적 잡음 환경에서 가장 효과적이었습니다.</p>
+                    <h3 style="margin-top: 15px;">디코딩 제어만으로 안정화</h3>
+                    <p>반복 환각 루프를 <code>repetition_penalty</code>, <code>no_repeat_ngram_size</code>, 동적 <code>max_new_tokens</code>로 제어한 것만으로 <code>Custom_WAV</code> LoRA <strong>CER -69.06%p</strong>(146.41% → 77.35%), <strong>WER -82.58%p</strong>(179.21% → 96.63%)가 안정화되었습니다.</p>
                 </div>
                 <div class="tech-card">
                     <span class="badge" style="background-color: #fef08a; color: #854d0e;">Insight 2</span>
-                    <h3 style="margin-top: 15px;">Rank 증가의 역효과</h3>
-                    <p>Rank를 32로 늘려 파라미터 용량을 키운 모델은 오히려 r=8 모델보다 오답률이 소폭 상승했습니다. 제한된 데이터셋 환경에서는 파라미터 과잉이
-                        <strong>Overfitting</strong>이나 최적화 불안정을 유발할 수 있음을 시사합니다.
-                    </p>
+                    <h3 style="margin-top: 15px;">전술 노이즈 증강의 순수 기여도</h3>
+                    <p>모든 하이퍼파라미터를 고정하고 증강만 끈 Clean-only 대비, Stage 1은 <code>Custom_WAV</code>에서 <strong>CER -36.84%p</strong>, <strong>WER -35.95%p</strong>를 방어했습니다. 증강 없이 낭독체만 학습하면 실제 무전 환경에서 오히려 크게 나빠집니다.</p>
                 </div>
                 <div class="tech-card">
                     <span class="badge" style="background-color: #fee2e2; color: #991b1b;">Insight 3</span>
-                    <h3 style="margin-top: 15px;">학습 붕괴</h3>
-                    <p>모든 어텐션 모듈을 타겟으로 한 모델은 WER이 331%를 초과했습니다. 이는 사전 학습된 모델의 유용한 표현력이 과도한 업데이트로 인해 무너지는 <strong>망각
-                            현상Catastrophic Forgetting</strong>이 발생했기 때문입니다.</p>
+                    <h3 style="margin-top: 15px;">Stage 2 소폭 상승 원인</h3>
+                    <p>Stage 2 CER은 77.35% → 80.06%로 소폭 올랐습니다. Stage 1(2에폭) + Stage 2(2에폭) 누적 4에폭 동안 <code>zeroth_korean</code> 낭독체에 과적합되었을 가능성과, 후단 재필터링으로 고주파 자음 에너지가 추가로 감쇠되었을 가능성을 원인으로 보고 있습니다.</p>
                 </div>
             </div>
         </section>
-        </table>
-        </section>
+
         <section id="examples">
-            <h2>사례 (Real Extracted Examples)</h2>
-            <p>실제 <code>extract_sample.py</code>를 통해 추출된 LibriSpeech 검증 데이터셋의 추론 결과입니다. 전장 환경(대역폭 제한 및 노이즈 합성)에서
-                Baseline과 파인튜닝 모델의 인식 차이를 보여줍니다.</p>
+            <h2>실제 추론 사례 (Custom_WAV Examples)</h2>
+            <p><code>src/eval_robustness.py --mode custom</code>으로 실제 전장 무전 클립을 추론한 결과입니다.</p>
 
             <!-- Sample 1 -->
             <div class="example-box">
                 <div style="display: flex; justify-content: space-between; align-items: center;">
-                    <h3 style="margin: 0;">Sample 1. 노이즈로 인한 할루시네이션(환각) 방어</h3>
-                    <span class="badge">LibriSpeech Sample #0</span>
+                    <h3 style="margin: 0;">Sample 1. 표준 야전 무전 교신</h3>
+                    <span class="badge">Custom_WAV [9]</span>
                 </div>
 
                 <div class="transcript-compare">
                     <div class="transcript-item">
                         <strong>Ground Truth (정답)</strong>
-                        <p>HE WAS IN A FEVERED STATE OF MIND OWING TO THE BLIGHT HIS WIFE'S ACTION THREATENED TO CAST
-                            UPON HIS ENTIRE FUTURE</p>
+                        <p>적 전차소대 출현 현 시간부로 기동하여 적 격멸할 것 이상 당소 퓨마 현 시간부로 공격하겠음 이상 적 전차 한 대 출현</p>
                     </div>
                     <div class="transcript-item">
-                        <strong>Baseline (Zero-shot) 예측</strong>
-                        <p><span class="error-text">SHE</span> WAS IN A <span class="error-text">FEVER</span> STATE OF
-                            MIND, <span class="error-text">YELLING</span> TO THE <span class="error-text">BLYTHE AND
-                                BLYTHE ACCIDENT THREAT TO CASTLEMONT AND THE OHIO PEOPLE.</span></p>
-                        <span style="font-size: 0.85rem; color: #64748b;">* 노이즈를 사람 목소리로 착각하여 아예 없는 문장을 창조해냄</span>
+                        <strong>Base (Zero-shot) 예측</strong>
+                        <p><span class="error-text">전차소대출연</span> 현시간으로 기동하여 <span class="error-text">전경멸할</span> 것 이상</p>
+                        <span style="font-size: 0.85rem; color: #64748b;">* '출현'을 '출연'으로 인식하고 띄어쓰기가 붙음</span>
                     </div>
                 </div>
                 <div class="transcript-compare"
                     style="grid-template-columns: 1fr; background: #f0fdf4; border: 1px solid #bbf7d0;">
                     <div class="transcript-item">
-                        <strong style="color: #166534;">Tactical Whisper (LoRA r=8) 예측</strong>
-                        <p>HE WAS IN A FEVER STATE OF MIND OWING TO THE BLIGHT HIS WIFE'S ACTION THREATED HIS HATS OF
-                            HOT IN THE FIRE SEAVER</p>
-                        <span style="font-size: 0.85rem; color: #166534;">* 후반부에 약간의 오류(CER)는 있으나, 문장의 전체적인 문맥과 단어를 정확하게
-                            보존함</span>
+                        <strong style="color: #166534;">Tactical Qwen3-ASR (LoRA) 예측</strong>
+                        <p>전차소대 출현 현시간으로 기동하여 <span style="color: #ea580c; text-decoration: underline;">저 경매할</span> 것 이상</p>
+                        <span style="font-size: 0.85rem; color: #166534;">* '전차소대 출현'의 군사 용어와 띄어쓰기를 복원함 ('격멸'은 여전히 오인식)</span>
                     </div>
                 </div>
             </div>
@@ -536,136 +665,137 @@
             <!-- Sample 2 -->
             <div class="example-box">
                 <div style="display: flex; justify-content: space-between; align-items: center;">
-                    <h3 style="margin: 0;">Sample 2. 단어 왜곡 및 누락 복구</h3>
-                    <span class="badge">LibriSpeech Sample #1</span>
+                    <h3 style="margin: 0;">Sample 2. 극저 SNR 디코더 환각 루프</h3>
+                    <span class="badge">Custom_WAV [5]</span>
                 </div>
 
                 <div class="transcript-compare">
                     <div class="transcript-item">
                         <strong>Ground Truth (정답)</strong>
-                        <p>HE WOULD HAVE TO PAY HER THE MONEY WHICH SHE WOULD NOW REGULARLY DEMAND OR THERE WOULD BE
-                            TROUBLE IT DID NOT MATTER WHAT HE DID</p>
+                        <p>여기는 브라보반 적전차 출현 자체 화력으로 제압하겠음 이상 소대 사격임무 포수 대탄 적전차 쏴</p>
                     </div>
                     <div class="transcript-item">
-                        <strong>Baseline (Zero-shot) 예측</strong>
-                        <p><span class="error-text">YOU</span> WOULD HAVE TO PAY HER THE MONEY, WHICH SHE WOULD NOW
-                            <span class="error-text">REGULATE AS A MAN.</span> OR THERE WOULD BE TROUBLE. IT <span
-                                class="error-text">DOES</span> NOT MATTER WHAT <span class="error-text">SHE</span> DID.
-                        </p>
-                        <span style="font-size: 0.85rem; color: #64748b;">* 'regularly demand'를 'regulate as a man'으로
-                            완전히 다르게 인식함</span>
+                        <strong>LoRA 예측 (기본 디코딩)</strong>
+                        <p><span class="error-text">"어때 그래..." 형태가 약 80회 반복</span></p>
+                        <span style="font-size: 0.85rem; color: #64748b;">* 종료 토큰을 내지 못하고 같은 어절을 반복해 대량의 삽입 오류로 평균 CER을 왜곡함</span>
                     </div>
                 </div>
                 <div class="transcript-compare"
                     style="grid-template-columns: 1fr; background: #f0fdf4; border: 1px solid #bbf7d0;">
                     <div class="transcript-item">
-                        <strong style="color: #166534;">Tactical Whisper (LoRA r=8) 예측</strong>
-                        <p>HE WOULD HAVE TO PAY HER THE MONEY WHICH SHE WOULD NOW REGULARLY DEMAND OR THERE WOULD BE
-                            TROUBLE IT DID NOT MATTER WHAT <span
-                                style="color: #ea580c; text-decoration: underline;">SHE</span> DID</p>
-                        <span style="font-size: 0.85rem; color: #166534;">* 마지막 대명사(HE -> SHE) 오류 하나를 제외하고 노이즈 속에서도 원본
-                            스크립트를 거의 100% 복구함</span>
+                        <strong style="color: #166534;">환각 억제 디코딩 적용 후</strong>
+                        <p><code>repetition_penalty=1.2</code>, <code>no_repeat_ngram_size=3</code>, 동적 <code>max_new_tokens</code>로 반복 루프를 차단</p>
+                        <span style="font-size: 0.85rem; color: #166534;">* 이 제어로 LoRA 평균 CER이 146.41%에서 77.35%로 안정화됨 (표 1)</span>
                     </div>
                 </div>
             </div>
         </section>
 
-        <!-- 1. 참가 방법 Section -->
+        <!-- 참가 방법 Section -->
         <section id="participation">
-            <h2>참가 방법 (How to Participate)</h2>
-            <p>Tactical Whisper 챌린지에 참여하여 본인만의 파라미터 효율적 파인튜닝(PEFT) 모델을 제출하는 방법은 다음과 같습니다.</p>
+            <h2>재현 방법 (How to Reproduce)</h2>
+            <p>아래 순서로 Stage 1, Stage 2, Clean-only 대조군을 학습하고 평가할 수 있습니다. 전체 흐름은 <code>notebooks/run_on_colab.ipynb</code>에 정리되어 있습니다.</p>
             <div class="tech-grid">
                 <div class="tech-card">
                     <span class="badge" style="background-color: #e0e7ff; color: #3730a3;">Step 1</span>
-                    <h3 style="margin-top: 15px;">저장소 Fork 및 환경 세팅</h3>
-                    <p>공식 GitHub 저장소를 Fork한 후, <code>requirements.txt</code>를 통해 필요한 라이브러리를 설치합니다. 원활한 학습을 위해
-                        <strong>Google Colab T4 GPU</strong> 이상의 환경을 권장합니다.
-                    </p>
+                    <h3 style="margin-top: 15px;">Stage 1 / 대조군 학습</h3>
+                    <p><code>python src/train.py --config configs/config_qwen3_korean.yaml</code><br>대조군: <code>--config configs/config_qwen3_korean_clean.yaml --no_augmentation</code></p>
                 </div>
                 <div class="tech-card">
                     <span class="badge" style="background-color: #e0e7ff; color: #3730a3;">Step 2</span>
-                    <h3 style="margin-top: 15px;">모델 훈련 (Fine-tuning)</h3>
-                    <p>제공된 <code>train.py</code> 스크립트를 활용하여 LoRA 하이퍼파라미터(Rank, Alpha, Target Modules)를 자유롭게 튜닝하며 모델을
-                        학습시킵니다. (예: q_proj, v_proj 타겟팅)</p>
+                    <h3 style="margin-top: 15px;">Stage 2 이어 학습</h3>
+                    <p><code>--init_adapter_dir</code>로 Stage 1 어댑터를 불러와 <code>--epochs 2 --learning_rate 5e-5 --skip_zero_shot</code>으로 추가 학습합니다.</p>
                 </div>
                 <div class="tech-card">
                     <span class="badge" style="background-color: #e0e7ff; color: #3730a3;">Step 3</span>
-                    <h3 style="margin-top: 15px;">결과 제출 (Submission)</h3>
-                    <p>평가 스크립트를 실행하여 생성된 <code>eval_results.json</code> 파일과 훈련된 LoRA 어댑터(Adapter) 가중치를 메인 저장소로
-                        <strong>Pull Request</strong> 합니다.
-                    </p>
+                    <h3 style="margin-top: 15px;">평가</h3>
+                    <p><code>python src/eval_robustness.py --mode custom --custom_manifest data/field_manifest.csv</code> 및 <code>--mode snr</code>로 Base 대비 성능을 비교합니다.</p>
                 </div>
             </div>
         </section>
 
-        <!-- 2. 샘플 데이터 Section -->
+        <!-- 샘플 데이터 Section -->
         <section id="sample-data">
             <h2>샘플 데이터 구조 (Sample Data)</h2>
-            <p>데이터는 고정된 파일이 아닌, Hugging Face <code>datasets</code>를 통해 스트리밍되며 On-the-fly로 노이즈가 합성됩니다. 평가 시 모델이 입력받는 최종
-                데이터 형식은 아래 JSON 구조와 같습니다.</p>
-
+            <p><strong>① 외부 평가 매니페스트</strong> — <code>data/field_manifest.csv</code> (17행, 각 행은 <code>data/field_audio/</code>의 <code>.wav</code>와 1:1 대응)</p>
             <div
                 style="background-color: #0f172a; padding: 20px; border-radius: 8px; overflow-x: auto; color: #e2e8f0; font-family: monospace; font-size: 0.95rem; margin-top: 15px;">
-                <pre style="margin: 0;"><code>{
-  "audio": {
-    "path": "374-180298-0000.flac",
-    "array": [0.00124, -0.00231, 0.00512, ...], // 16kHz 리샘플링된 1D Tensor
-    "sampling_rate": 16000
-  },
-  "text": "the tactical situation requires immediate evacuation of sector seven.",
-  "degradation_metadata": {
-    "snr_db": -2.4,
-    "applied_filters": ["BandPass(300Hz-2500Hz)", "GaussianWhiteNoise"]
-  }
-}</code></pre>
+                <pre style="margin: 0;"><code>audio_filepath,text,status
+data/field_audio/clip_002.wav,사격 끝 약실검사 이상무 계속 공격하겠음,manual_verified
+data/field_audio/clip_003.wav,포수 대탄 이동전차,manual_verified
+data/field_audio/clip_021.wav,자체 화력으로 제압하겠음 이상 소대 사격임무,manual_verified</code></pre>
             </div>
-            <p style="margin-top: 15px; font-size: 0.9rem; color: var(--secondary);">※ 오디오 <code>array</code> 데이터는 전장 환경
-                시뮬레이션을 위해 원본 LibriSpeech 신호에 대역폭 제한과 백색 소음이 합성된 상태입니다.</p>
+
+            <p style="margin-top: 25px;"><strong>② 학습 데이터 증강 설정</strong> — <code>configs/config_qwen3_korean.yaml</code> (<code>kresnik/zeroth_korean</code>에 온더플라이 적용)</p>
+            <div
+                style="background-color: #0f172a; padding: 20px; border-radius: 8px; overflow-x: auto; color: #e2e8f0; font-family: monospace; font-size: 0.95rem; margin-top: 15px;">
+                <pre style="margin: 0;"><code>dataset:
+  name: "kresnik/zeroth_korean"
+  train_split: "train"
+  eval_split: "test[:200]"
+  sampling_rate: 16000
+
+audio:
+  enable_augmentation: true
+
+degradation:
+  enabled: true
+  min_snr_db: -5.0
+  max_snr_db: 10.0
+  central_freq: 1400.0
+  q: 0.707
+  noise_type: "mixed"
+  post_filter: true</code></pre>
+            </div>
+            <p style="margin-top: 15px; font-size: 0.9rem; color: var(--secondary);">※ 각 샘플은 <code>{"audio": {"array", "sampling_rate": 16000, "path"}, "text"}</code> 형태로 전달되며, 증강은 저장 없이 학습 시점에 파형에 바로 적용됩니다.</p>
         </section>
 
-        <!-- 3. 참고 자료 Section -->
+        <!-- 참고 자료 Section -->
         <section id="references">
             <h2>참고 자료 (References)</h2>
-            <p>성공적인 파인튜닝 전략 수립을 위해 반드시 읽어보아야 할 핵심 논문과 라이브러리 공식 문서입니다.</p>
+            <p>모델, 파인튜닝 기법, 라이브러리 공식 자료입니다.</p>
             <ul style="list-style-type: none; padding-left: 0;">
                 <li
                     style="margin-bottom: 15px; padding: 20px; background: var(--bg-light); border-radius: 8px; border: 1px solid var(--border);">
-                    <strong style="color: var(--primary-dark); font-size: 1.1rem;">📄 Robust Speech Recognition via
-                        Large-Scale Weak Supervision</strong><br>
-                    <span style="color: var(--secondary); display: block; margin-top: 5px;">OpenAI의 Whisper 모델 원논문. 모델의
-                        기본 아키텍처와 노이즈 환경에서의 제로샷(Zero-shot) 한계점을 파악할 수 있습니다.</span>
-                    <a href="https://arxiv.org/abs/2212.04356" target="_blank"
-                        style="display: inline-block; margin-top: 10px; color: var(--primary); text-decoration: none; font-weight: 600;">논문
-                        읽기 (arXiv) ↗</a>
+                    <strong style="color: var(--primary-dark); font-size: 1.1rem;">🤖 Qwen3-ASR-1.7B (Hugging Face)</strong><br>
+                    <span style="color: var(--secondary); display: block; margin-top: 5px;">본 프로젝트의 백본 모델 카드(<code>Qwen/Qwen3-ASR-1.7B-hf</code>)입니다.</span>
+                    <a href="https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf" target="_blank"
+                        style="display: inline-block; margin-top: 10px; color: var(--primary); text-decoration: none; font-weight: 600;">모델 카드 ↗</a>
                 </li>
                 <li
                     style="margin-bottom: 15px; padding: 20px; background: var(--bg-light); border-radius: 8px; border: 1px solid var(--border);">
-                    <strong style="color: var(--primary-dark); font-size: 1.1rem;">📄 LoRA: Low-Rank Adaptation of Large
-                        Language Models</strong><br>
-                    <span style="color: var(--secondary); display: block; margin-top: 5px;">본 챌린지의 핵심인 파라미터 효율적 튜닝(PEFT)
-                        기법의 원논문. 적은 가중치 업데이트만으로 모델 성능을 유지하는 수학적 배경을 제공합니다.</span>
+                    <strong style="color: var(--primary-dark); font-size: 1.1rem;">📄 LoRA: Low-Rank Adaptation of Large Language Models</strong><br>
+                    <span style="color: var(--secondary); display: block; margin-top: 5px;">파라미터 효율적 튜닝(PEFT) 기법의 원논문입니다.</span>
                     <a href="https://arxiv.org/abs/2106.09685" target="_blank"
-                        style="display: inline-block; margin-top: 10px; color: var(--primary); text-decoration: none; font-weight: 600;">논문
-                        읽기 (arXiv) ↗</a>
+                        style="display: inline-block; margin-top: 10px; color: var(--primary); text-decoration: none; font-weight: 600;">논문 읽기 (arXiv) ↗</a>
+                </li>
+                <li
+                    style="margin-bottom: 15px; padding: 20px; background: var(--bg-light); border-radius: 8px; border: 1px solid var(--border);">
+                    <strong style="color: var(--primary-dark); font-size: 1.1rem;">📄 QLoRA: Efficient Finetuning of Quantized LLMs</strong><br>
+                    <span style="color: var(--secondary); display: block; margin-top: 5px;">4-bit NF4 양자화 + LoRA 학습 기법의 원논문입니다.</span>
+                    <a href="https://arxiv.org/abs/2305.14314" target="_blank"
+                        style="display: inline-block; margin-top: 10px; color: var(--primary); text-decoration: none; font-weight: 600;">논문 읽기 (arXiv) ↗</a>
+                </li>
+                <li
+                    style="margin-bottom: 15px; padding: 20px; background: var(--bg-light); border-radius: 8px; border: 1px solid var(--border);">
+                    <strong style="color: var(--primary-dark); font-size: 1.1rem;">🛠️ Hugging Face PEFT Documentation</strong><br>
+                    <span style="color: var(--secondary); display: block; margin-top: 5px;"><code>LoraConfig</code>, <code>get_peft_model</code>, <code>PeftModel.from_pretrained</code> 등 실제 코드에서 사용한 API 문서입니다.</span>
+                    <a href="https://huggingface.co/docs/peft/index" target="_blank"
+                        style="display: inline-block; margin-top: 10px; color: var(--primary); text-decoration: none; font-weight: 600;">PEFT 공식 문서 ↗</a>
                 </li>
                 <li
                     style="padding: 20px; background: var(--bg-light); border-radius: 8px; border: 1px solid var(--border);">
-                    <strong style="color: var(--primary-dark); font-size: 1.1rem;">🛠️ Hugging Face PEFT & Transformers
-                        Documentation</strong><br>
-                    <span style="color: var(--secondary); display: block; margin-top: 5px;">실제 코드를 작성할 때 참조해야 하는 공식 API
-                        가이드. <code>LoraConfig</code> 및 타겟 모듈 설정 방법을 확인할 수 있습니다.</span>
-                    <a href="https://huggingface.co/docs/peft/index" target="_blank"
-                        style="display: inline-block; margin-top: 10px; color: var(--primary); text-decoration: none; font-weight: 600;">PEFT
-                        공식 문서 ↗</a>
+                    <strong style="color: var(--primary-dark); font-size: 1.1rem;">📚 kresnik/zeroth_korean Dataset</strong><br>
+                    <span style="color: var(--secondary); display: block; margin-top: 5px;">학습에 사용한 한국어 낭독 음성 데이터셋입니다.</span>
+                    <a href="https://huggingface.co/datasets/kresnik/zeroth_korean" target="_blank"
+                        style="display: inline-block; margin-top: 10px; color: var(--primary); text-decoration: none; font-weight: 600;">데이터셋 페이지 ↗</a>
                 </li>
             </ul>
         </section>
 
         <section id="resources">
             <h2>코드와 자료 (Resources)</h2>
-            <p>본 프로젝트는 <strong>Google Colab T4 GPU</strong> 환경에서 PyTorch 및 Hugging Face 생태계(Transformers, PEFT)를
-                기반으로
-                작성되었습니다. 모든 코드는 MLOps 구조에 맞게 모듈화되어 아래 저장소에 공개되어 있습니다.</p>
+            <p>본 프로젝트는 <strong>Google Colab (T4 GPU)</strong> 환경에서 PyTorch와 Hugging Face 생태계(Transformers, PEFT, bitsandbytes)를 기반으로 작성되었습니다. 상세 분석은 저장소의 <code>docs/field_evaluation_analysis.md</code>에서 확인할 수 있습니다.</p>
 
             <div style="text-align: center; margin-top: 30px;">
                 <a href="https://github.com/jyj-08/Speech-Challenge-2026" class="btn" target="_blank">
@@ -687,24 +817,27 @@
     </div>
     <script>
         document.addEventListener("DOMContentLoaded", function () {
-            const ctx = document.getElementById('metricsChart').getContext('2d');
-            new Chart(ctx, {
+            const canvas = document.getElementById('metricsChart');
+            if (!canvas || typeof Chart === 'undefined') {
+                return;
+            }
+            new Chart(canvas.getContext('2d'), {
                 type: 'bar',
                 data: {
-                    labels: ['LoRA (r=8, q/v)', 'LoRA (r=32, q/v)', 'Baseline (Zero-shot)', 'All Attention (r=8)'],
+                    labels: ['Base (Zero-shot)', 'Clean-only LoRA', 'Stage 1 LoRA', 'Stage 2 LoRA'],
                     datasets: [
                         {
-                            label: 'WER (%)',
-                            data: [44.23, 49.56, 70.72, 331.56],
-                            backgroundColor: 'rgba(37, 99, 235, 0.85)', // Primary color
-                            borderColor: 'rgba(30, 64, 175, 1)',       // Primary dark
+                            label: 'CER (%)',
+                            data: [76.24, 114.19, 77.35, 80.06],
+                            backgroundColor: 'rgba(37, 99, 235, 0.85)',
+                            borderColor: 'rgba(30, 64, 175, 1)',
                             borderWidth: 1,
                             borderRadius: 4
                         },
                         {
-                            label: 'CER (%)',
-                            data: [32.42, 42.99, 38.50, 306.65],
-                            backgroundColor: 'rgba(71, 85, 105, 0.7)', // Secondary color
+                            label: 'WER (%)',
+                            data: [100.56, 132.58, 96.63, 102.25],
+                            backgroundColor: 'rgba(71, 85, 105, 0.7)',
                             borderColor: 'rgba(51, 65, 85, 1)',
                             borderWidth: 1,
                             borderRadius: 4
@@ -726,7 +859,7 @@
                     plugins: {
                         title: {
                             display: true,
-                            text: '모델 아키텍처별 성능 비교 (수치가 낮을수록 우수함)',
+                            text: 'Custom_WAV 17클립 모델별 CER / WER (낮을수록 우수)',
                             font: { size: 15, family: "'Noto Sans KR', sans-serif" },
                             padding: { bottom: 20 }
                         },
