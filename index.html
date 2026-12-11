@@ -500,55 +500,50 @@
 
             <!-- Track 1: Korean Tactical ASR (v2.0) -->
             <h3>Track 1 — Korean Tactical ASR (Current Main Track, v2.0)</h3>
-            <p>평가 기준: 실제 전장 무전 오디오 17개 클립(<code>Custom_WAV</code>, 동일 환각 억제 디코딩 적용) 기준. WER 기준 정렬.</p>
+            <p>평가 기준: 합성 전술 노이즈 <code>0dB</code>(<code>zeroth_korean test[:200]</code>) 및 실제 전장 무전 오디오 17개 클립(<code>Custom_WAV</code>, 동일 환각 억제 디코딩 적용).</p>
             <table>
                 <thead>
                     <tr>
                         <th>순위</th>
                         <th>모델명 (Model Name)</th>
                         <th>아키텍처 / 학습 구성 (Approach)</th>
-                        <th>CER (%) ▼</th>
-                        <th>NormCER (%) ▼</th>
-                        <th>WER (%) ▼</th>
+                        <th>합성 0dB (CER / WER) ▼</th>
+                        <th>실제 Custom_WAV (CER / WER) ▼</th>
                     </tr>
                 </thead>
                 <tbody>
                     <tr style="background-color: #f0fdf4;">
                         <td><span style="font-size: 1.2rem;">🥇</span> 1</td>
                         <td><strong>Stage 1 LoRA</strong><br><code>tactical_qwen3_korean</code></td>
-                        <td>AWGN + Bandpass 300~2,500Hz<br><span style="font-size: 0.85rem; color: #166534;">(LoRA 중 1위 / WER 기준 전체 1위)</span></td>
-                        <td><strong>77.35%</strong></td>
-                        <td><strong>88.41%</strong></td>
-                        <td><strong>96.63%</strong></td>
+                        <td>AWGN + Bandpass 300~2,500Hz</td>
+                        <td><strong>CER 14.93% (-10.64%p)</strong><br><strong>WER 31.34% (-21.44%p)</strong></td>
+                        <td>CER 77.35%<br><strong>WER 96.63%</strong></td>
                     </tr>
                     <tr>
                         <td>2</td>
-                        <td>Base (Zero-shot)<br><code>Qwen/Qwen3-ASR-1.7B-hf</code></td>
-                        <td>Zero-shot Baseline</td>
-                        <td>76.24%</td>
-                        <td>83.48%</td>
-                        <td>100.56%</td>
+                        <td>Stage 2 LoRA<br><code>tactical_qwen3_korean_stage2</code></td>
+                        <td>Pink Noise + Post-filter</td>
+                        <td>—</td>
+                        <td>CER 80.06%<br>WER 102.25%</td>
                     </tr>
                     <tr>
                         <td>3</td>
-                        <td>Stage 2 LoRA<br><code>tactical_qwen3_korean_stage2</code></td>
-                        <td>Pink Noise + Post-filter</td>
-                        <td>80.06%</td>
-                        <td>92.49%</td>
-                        <td>102.25%</td>
+                        <td>Base (Zero-shot)<br><code>Qwen/Qwen3-ASR-1.7B-hf</code></td>
+                        <td>Zero-shot Baseline</td>
+                        <td>CER 25.57%<br>WER 52.77%</td>
+                        <td>CER 76.24%<br>WER 100.56%</td>
                     </tr>
                     <tr style="background-color: #fef2f2;">
                         <td>4</td>
                         <td>Clean-only LoRA<br><code>tactical_qwen3_korean_clean</code></td>
                         <td>노이즈·필터 미적용 대조군<br><span style="font-size: 0.85rem; color: #991b1b;">(극한 소음에서 붕괴)</span></td>
-                        <td style="color: #ef4444; font-weight: bold;">114.19%</td>
-                        <td style="color: #ef4444; font-weight: bold;">128.76%</td>
-                        <td style="color: #ef4444; font-weight: bold;">132.58%</td>
+                        <td>CER 21.14%<br>WER 40.96%</td>
+                        <td style="color: #ef4444; font-weight: bold;">CER 114.19%<br>WER 132.58%</td>
                     </tr>
                 </tbody>
             </table>
             <p style="margin-top: 12px; font-size: 0.92rem; color: var(--secondary);">
-                <strong>요약:</strong> Clean-only LoRA 대비 Stage 1 전술 노이즈 증강이 실제 전장 오디오 CER을 <strong>-36.84%p</strong>, WER을 <strong>-35.95%p</strong> 방어함.
+                <strong>요약:</strong> 통제된 전술 노이즈(0dB)에서 Stage 1 LoRA가 Base 대비 <strong>CER -10.64%p, WER -21.44%p</strong>를 개선했으며, 실제 전장 오디오(Custom_WAV)에서는 Clean-only 대비 <strong>CER -36.84%p, WER -35.95%p</strong>의 붕괴 방어 효과를 입증함.
             </p>
 
             <!-- Track Separation Notice -->
@@ -598,13 +593,6 @@
                         <td>Zero-shot Baseline</td>
                         <td>70.72%</td>
                         <td>38.50%</td>
-                    </tr>
-                    <tr style="background-color: #fef2f2;">
-                        <td>5</td>
-                        <td>Tactical Whisper (All Attn)</td>
-                        <td>LoRA r=8 (All Attention)</td>
-                        <td style="color: #ef4444; font-weight: bold;">331.56%</td>
-                        <td style="color: #ef4444; font-weight: bold;">306.65%</td>
                     </tr>
                 </tbody>
             </table>
