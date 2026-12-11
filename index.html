@@ -496,9 +496,121 @@
         </section>
 
         <section id="leaderboard">
-            <h2>실험 결과 (Results)</h2>
+            <h2>리더보드 (Leaderboard)</h2>
 
-            <h3>표 1. 디코딩 환각 억제 전후 비교 (<code>Custom_WAV</code> 17클립, Stage 1)</h3>
+            <!-- Track 1: Korean Tactical ASR (v2.0) -->
+            <h3>Track 1 — Korean Tactical ASR (Current Main Track, v2.0)</h3>
+            <p>평가 기준: 실제 전장 무전 오디오 17개 클립(<code>Custom_WAV</code>, 동일 환각 억제 디코딩 적용) 기준. WER 기준 정렬.</p>
+            <table>
+                <thead>
+                    <tr>
+                        <th>순위</th>
+                        <th>모델명 (Model Name)</th>
+                        <th>아키텍처 / 학습 구성 (Approach)</th>
+                        <th>CER (%) ▼</th>
+                        <th>NormCER (%) ▼</th>
+                        <th>WER (%) ▼</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr style="background-color: #f0fdf4;">
+                        <td><span style="font-size: 1.2rem;">🥇</span> 1</td>
+                        <td><strong>Stage 1 LoRA</strong><br><code>tactical_qwen3_korean</code></td>
+                        <td>AWGN + Bandpass 300~2,500Hz<br><span style="font-size: 0.85rem; color: #166534;">(LoRA 중 1위 / WER 기준 전체 1위)</span></td>
+                        <td><strong>77.35%</strong></td>
+                        <td><strong>88.41%</strong></td>
+                        <td><strong>96.63%</strong></td>
+                    </tr>
+                    <tr>
+                        <td>2</td>
+                        <td>Base (Zero-shot)<br><code>Qwen/Qwen3-ASR-1.7B-hf</code></td>
+                        <td>Zero-shot Baseline</td>
+                        <td>76.24%</td>
+                        <td>83.48%</td>
+                        <td>100.56%</td>
+                    </tr>
+                    <tr>
+                        <td>3</td>
+                        <td>Stage 2 LoRA<br><code>tactical_qwen3_korean_stage2</code></td>
+                        <td>Pink Noise + Post-filter</td>
+                        <td>80.06%</td>
+                        <td>92.49%</td>
+                        <td>102.25%</td>
+                    </tr>
+                    <tr style="background-color: #fef2f2;">
+                        <td>4</td>
+                        <td>Clean-only LoRA<br><code>tactical_qwen3_korean_clean</code></td>
+                        <td>노이즈·필터 미적용 대조군<br><span style="font-size: 0.85rem; color: #991b1b;">(극한 소음에서 붕괴)</span></td>
+                        <td style="color: #ef4444; font-weight: bold;">114.19%</td>
+                        <td style="color: #ef4444; font-weight: bold;">128.76%</td>
+                        <td style="color: #ef4444; font-weight: bold;">132.58%</td>
+                    </tr>
+                </tbody>
+            </table>
+            <p style="margin-top: 12px; font-size: 0.92rem; color: var(--secondary);">
+                <strong>요약:</strong> Clean-only LoRA 대비 Stage 1 전술 노이즈 증강이 실제 전장 오디오 CER을 <strong>-36.84%p</strong>, WER을 <strong>-35.95%p</strong> 방어함.
+            </p>
+
+            <!-- Track Separation Notice -->
+            <div style="margin: 30px 0; padding: 14px 18px; background-color: #f8fafc; border-left: 4px solid var(--primary); border-radius: 8px; border-top: 1px solid var(--border); border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);">
+                <span class="badge">트랙 분리 안내</span>
+                <span style="font-size: 0.92rem; color: var(--secondary);">v1.0(영어 LibriSpeech)과 v2.0(한국어 전장 무전)은 언어·데이터셋·평가 기준이 상이하므로 공정한 비교를 위해 트랙을 분리하여 집계합니다.</span>
+            </div>
+
+            <!-- Track 2: English Tactical Whisper (Legacy Track, v1.0) -->
+            <h3>Track 2 — English Tactical Whisper (Legacy Track, v1.0)</h3>
+            <p>평가 기준: <code>openslr/librispeech_asr</code> (<code>clean</code>, <code>validation[:50]</code>, 전술 열화 적용) 기준. WER 기준 정렬.</p>
+            <table>
+                <thead>
+                    <tr>
+                        <th>순위</th>
+                        <th>모델명 (Model Name)</th>
+                        <th>아키텍처 구성 (Approach)</th>
+                        <th>WER (%) ▼</th>
+                        <th>CER (%) ▼</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr style="background-color: #f0fdf4;">
+                        <td><span style="font-size: 1.2rem;">🥇</span> 1</td>
+                        <td><strong>Hellcat</strong><br><code>submissions/Hellcat</code></td>
+                        <td>Whisper-small · LoRA r=64, alpha=128 (q, k, v, out, fc1, fc2)</td>
+                        <td><strong>24.33%</strong></td>
+                        <td><strong>16.12%</strong></td>
+                    </tr>
+                    <tr>
+                        <td>2</td>
+                        <td>Tactical Whisper (Ours)</td>
+                        <td>LoRA r=8 (q_proj, v_proj)</td>
+                        <td>44.23%</td>
+                        <td>32.42%</td>
+                    </tr>
+                    <tr>
+                        <td>3</td>
+                        <td>Tactical Whisper (r=32)</td>
+                        <td>LoRA r=32 (q_proj, v_proj)</td>
+                        <td>49.56%</td>
+                        <td>42.99%</td>
+                    </tr>
+                    <tr>
+                        <td>4</td>
+                        <td>Whisper Small</td>
+                        <td>Zero-shot Baseline</td>
+                        <td>70.72%</td>
+                        <td>38.50%</td>
+                    </tr>
+                    <tr style="background-color: #fef2f2;">
+                        <td>5</td>
+                        <td>Tactical Whisper (All Attn)</td>
+                        <td>LoRA r=8 (All Attention)</td>
+                        <td style="color: #ef4444; font-weight: bold;">331.56%</td>
+                        <td style="color: #ef4444; font-weight: bold;">306.65%</td>
+                    </tr>
+                </tbody>
+            </table>
+
+            <!-- Supplementary Ablation Tables -->
+            <h3>보조 실험 1. 디코딩 환각 억제 전후 비교 (<code>Custom_WAV</code> 17클립, Stage 1)</h3>
             <table>
                 <thead>
                     <tr>
@@ -530,51 +642,7 @@
                 </tbody>
             </table>
 
-            <h3>표 2. 절제 실험 (Ablation Study) — <code>Custom_WAV</code>, 동일 환각 억제 조건</h3>
-            <table>
-                <thead>
-                    <tr>
-                        <th>모델</th>
-                        <th>학습 데이터 구성</th>
-                        <th>CER (%) ▼</th>
-                        <th>NormCER (%) ▼</th>
-                        <th>WER (%) ▼</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    <tr style="background-color: #f0fdf4;">
-                        <td><strong>Base (Zero-shot)</strong></td>
-                        <td>-</td>
-                        <td><strong>76.24%</strong></td>
-                        <td><strong>83.48%</strong></td>
-                        <td>100.56%</td>
-                    </tr>
-                    <tr style="background-color: #fef2f2;">
-                        <td>Clean-only LoRA<br><code>tactical_qwen3_korean_clean</code></td>
-                        <td>무증강</td>
-                        <td style="color: #ef4444; font-weight: bold;">114.19% (+37.96%p)</td>
-                        <td style="color: #ef4444; font-weight: bold;">128.76%</td>
-                        <td style="color: #ef4444; font-weight: bold;">132.58%</td>
-                    </tr>
-                    <tr>
-                        <td>Stage 1 LoRA<br><code>tactical_qwen3_korean</code></td>
-                        <td>Bandpass + AWGN</td>
-                        <td>77.35% (+1.12%p)</td>
-                        <td>88.41%</td>
-                        <td><strong>96.63%</strong></td>
-                    </tr>
-                    <tr>
-                        <td>Stage 2 LoRA<br><code>tactical_qwen3_korean_stage2</code></td>
-                        <td>Pink + Post-filter</td>
-                        <td>80.06% (+3.83%p)</td>
-                        <td>92.49%</td>
-                        <td>102.25%</td>
-                    </tr>
-                </tbody>
-            </table>
-            <p style="font-size: 0.9rem; color: var(--secondary);">※ 괄호 안 수치는 Base 대비 CER 변화량입니다.</p>
-
-            <h3>표 3. Clean-only LoRA의 합성 SNR 구간별 CER (<code>zeroth_korean test[:200]</code>)</h3>
+            <h3>보조 실험 2. Clean-only LoRA의 합성 SNR 구간별 CER (<code>zeroth_korean test[:200]</code>)</h3>
             <table>
                 <thead>
                     <tr>
