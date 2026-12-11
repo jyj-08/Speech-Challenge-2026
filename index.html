@@ -671,48 +671,17 @@
                 </div>
             </div>
 
-            <!-- Real Battlefield Clip 1 Audio Card -->
+            <!-- Real Battlefield Clip 9 Audio Card -->
             <div class="example-box">
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
-                    <h3 style="margin: 0;">실제 전장 무전 클립 청취 및 추론 비교 (wav 1)</h3>
-                    <span class="badge">Custom_WAV [1] · clip_001.wav</span>
+                    <h3 style="margin: 0;">Sample 1. 실제 전장 무전 교신 청취 및 추론 비교 (Custom_WAV #9)</h3>
+                    <span class="badge">Custom_WAV #9 · clip_020.wav</span>
                 </div>
 
                 <div style="background: white; padding: 15px 20px; border-radius: 8px; border: 1px solid var(--border);">
-                    <audio controls preload="metadata" style="width: 100%;" src="assets/audio/field_clip_01.wav">
+                    <audio controls preload="metadata" style="width: 100%;" src="assets/audio/field_clip_09.wav">
                         브라우저가 오디오 재생을 지원하지 않습니다.
                     </audio>
-                </div>
-
-                <div class="transcript-compare">
-                    <div class="transcript-item">
-                        <strong>Ground Truth (정답)</strong>
-                        <p>통제 01 공격준비 끝 그대들이 있기에 중대장이 항상 행복합니다 강호중대 파이팅</p>
-                    </div>
-                    <div class="transcript-item">
-                        <strong>Base (Zero-shot) 예측</strong>
-                        <p><span class="error-text">동지에 보이시오라 준비됐나</span> <span class="error-text">기도들이 밑기에 준비상태로</span> 항상 <span class="error-text">보관합니다</span> <span class="error-text">나오지 말지</span></p>
-                        <span style="font-size: 0.85rem; color: #64748b;">* '항상 행복합니다'를 '항상 보관합니다'로 오인식</span>
-                    </div>
-                </div>
-                <div class="transcript-compare"
-                    style="grid-template-columns: 1fr; background: #f0fdf4; border: 1px solid #bbf7d0;">
-                    <div class="transcript-item">
-                        <strong style="color: #166534;">Tactical Qwen3-ASR (LoRA) 예측</strong>
-                        <p><span style="color: #ea580c; text-decoration: underline;">어우씨 어우씨 어우씨 어우씨 어우씨 기자들이 집기에 준비상황이</span> <strong>항상 행복합니다</strong> <span style="color: #ea580c; text-decoration: underline;">나오시죠 아직</span></p>
-                        <span style="font-size: 0.85rem; color: #166534;">* 핵심 어절 '항상 행복합니다' 복원 (전반부 포성 구간 반복은 환각 억제 디코딩 적용 대상)</span>
-                    </div>
-                </div>
-                <p style="margin: 0; font-size: 0.82rem; color: var(--text-muted); text-align: right;">
-                    ※ 출처: KFN 국방TV (비영리 학술 연구·성능 평가 목적 인용)
-                </p>
-            </div>
-
-            <!-- Sample 1 -->
-            <div class="example-box">
-                <div style="display: flex; justify-content: space-between; align-items: center;">
-                    <h3 style="margin: 0;">Sample 1. 표준 야전 무전 교신</h3>
-                    <span class="badge">Custom_WAV [9]</span>
                 </div>
 
                 <div class="transcript-compare">
@@ -723,17 +692,23 @@
                     <div class="transcript-item">
                         <strong>Base (Zero-shot) 예측</strong>
                         <p><span class="error-text">전차소대출연</span> 현시간으로 기동하여 <span class="error-text">전경멸할</span> 것 이상</p>
-                        <span style="font-size: 0.85rem; color: #64748b;">* '출현'을 '출연'으로 인식하고 띄어쓰기가 붙음</span>
+                        <span style="font-size: 0.85rem; color: #64748b;">* '출현'을 '출연'으로 오인식하고 띄어쓰기가 붙음</span>
                     </div>
                 </div>
                 <div class="transcript-compare"
                     style="grid-template-columns: 1fr; background: #f0fdf4; border: 1px solid #bbf7d0;">
                     <div class="transcript-item">
-                        <strong style="color: #166534;">Tactical Qwen3-ASR (LoRA) 예측</strong>
-                        <p>전차소대 출현 현시간으로 기동하여 <span style="color: #ea580c; text-decoration: underline;">저 경매할</span> 것 이상</p>
-                        <span style="font-size: 0.85rem; color: #166534;">* '전차소대 출현'의 군사 용어와 띄어쓰기를 복원함 ('격멸'은 여전히 오인식)</span>
+                        <strong style="color: #166534;">Tactical Qwen3-ASR (LoRA) 예측 (CER 51.5%)</strong>
+                        <p><strong>전차소대 출현 현시간으로 기동하여</strong> <span style="color: #ea580c; text-decoration: underline;">저 경매할</span> 것 이상 <span class="error-text">박원순 허경영 오세훈 이성택 임영웅 김진태 대표</span></p>
+                        <ul style="font-size: 0.88rem; color: #334155; margin: 10px 0 0 0; padding-left: 18px;">
+                            <li><strong>전반부 (군사 문맥 복원):</strong> 소음 속에서도 <code>"전차소대 출현"</code>, <code>"현시간으로 기동하여"</code> 등 핵심 전술 어휘와 띄어쓰기를 안정적으로 복원함.</li>
+                            <li><strong>후반부 (일반 LLM Prior 편향 한계):</strong> 음향적으로 유사한 <code>"적 격멸할 것"</code>을 일상어인 <code>"저 경매할 것"</code>으로 오인식하고, 후반부 극저 SNR 구간에서 음향 단서가 약해지자 일반 한국어 코퍼스로 사전학습된 내부 LLM 디코더가 뉴스·유명인 이름 나열(<code>"박원순 허경영 오세훈..."</code>)로 빠지는 한계를 확인함.</li>
+                        </ul>
                     </div>
                 </div>
+                <p style="margin: 0; font-size: 0.82rem; color: var(--text-muted); text-align: right;">
+                    ※ 출처: KFN 국방TV (비영리 학술 연구·성능 평가 목적 인용)
+                </p>
             </div>
 
             <!-- Sample 2 -->
@@ -760,6 +735,24 @@
                         <strong style="color: #166534;">환각 억제 디코딩 적용 후</strong>
                         <p><code>repetition_penalty=1.2</code>, <code>no_repeat_ngram_size=3</code>, 동적 <code>max_new_tokens</code>로 반복 루프를 차단</p>
                         <span style="font-size: 0.85rem; color: #166534;">* 이 제어로 LoRA 평균 CER이 146.41%에서 77.35%로 안정화됨 (표 1)</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Future Work -->
+            <div style="margin-top: 30px;">
+                <h3>향후 연구 제언 (Future Work)</h3>
+                <p style="font-size: 0.95rem; color: var(--secondary);"><code>Custom_WAV #9</code> 사례에서 확인된 일반 LLM 디코더의 도메인 편향 한계를 극복하기 위해 다음 두 가지 개선 방향을 제안합니다.</p>
+                <div class="tech-grid">
+                    <div class="tech-card">
+                        <span class="badge" style="background-color: #e0f2fe; color: #0369a1;">Future Work 1</span>
+                        <h4 style="margin: 12px 0 8px 0; font-size: 1.05rem;">군사 도메인 특화 언어 모델 및 Contextual Biasing 도입</h4>
+                        <p style="margin: 0; font-size: 0.92rem; color: var(--secondary);">디코딩 단계에서 군사 교범·호출부호·전술 용어 사전에 가중치를 부여(Hotword Boosting / Shallow Fusion)하여 <code>"격멸→경매"</code> 같은 동음이의어 오인식과 일반 도메인 환각을 억제합니다.</p>
+                    </div>
+                    <div class="tech-card">
+                        <span class="badge" style="background-color: #e0f2fe; color: #0369a1;">Future Work 2</span>
+                        <h4 style="margin: 12px 0 8px 0; font-size: 1.05rem;">군사 명령문 합성 데이터(TTS) 혼합 학습</h4>
+                        <p style="margin: 0; font-size: 0.92rem; color: var(--secondary);">일반 낭독체(<code>zeroth_korean</code>) 위주 학습의 한계를 보완하기 위해 짧은 군사 무전 교신 문장을 TTS로 합성해 전술 노이즈 증강 파이프라인에 혼합합니다.</p>
                     </div>
                 </div>
             </div>
