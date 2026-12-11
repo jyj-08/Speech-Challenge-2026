@@ -500,7 +500,7 @@
 
             <!-- Track 1: Korean Tactical ASR (v2.0) -->
             <h3>Track 1 — Korean Tactical ASR (Current Main Track, v2.0)</h3>
-            <p>평가 기준: 합성 전술 노이즈 <code>0dB</code>(<code>zeroth_korean test[:200]</code>) 및 실제 전장 무전 오디오 17개 클립(<code>Custom_WAV</code>, 동일 환각 억제 디코딩 적용).</p>
+            <p>평가 기준: 합성 전술 노이즈 <code>0dB</code>(<code>zeroth_korean test[:200]</code>) 및 실제 전장 무전 오디오 17개 클립(<code>Custom_WAV</code>, 동일 환각 억제 디코딩 적용). <code>Custom_WAV</code> WER 및 <code>0dB</code> 백색소음 기준 정렬.</p>
             <table>
                 <thead>
                     <tr>
@@ -514,27 +514,34 @@
                 <tbody>
                     <tr style="background-color: #f0fdf4;">
                         <td><span style="font-size: 1.2rem;">🥇</span> 1</td>
-                        <td><strong>Stage 1 LoRA</strong><br><code>tactical_qwen3_korean</code></td>
+                        <td><strong>Stage 1 LoRA (Ours)</strong><br><code>tactical_qwen3_korean</code></td>
                         <td>AWGN + Bandpass 300~2,500Hz</td>
                         <td><strong>CER 14.93% (-10.64%p)</strong><br><strong>WER 31.34% (-21.44%p)</strong></td>
                         <td>CER 77.35%<br><strong>WER 96.63%</strong></td>
                     </tr>
                     <tr>
                         <td>2</td>
+                        <td>Base (Zero-shot)<br><code>Qwen/Qwen3-ASR-1.7B-hf</code></td>
+                        <td>Zero-shot Baseline</td>
+                        <td>CER 25.57%<br>WER 52.77%</td>
+                        <td>CER 76.24%<br>WER 100.56%</td>
+                    </tr>
+                    <tr>
+                        <td>3</td>
                         <td>Stage 2 LoRA<br><code>tactical_qwen3_korean_stage2</code></td>
                         <td>Pink Noise + Post-filter</td>
                         <td>—</td>
                         <td>CER 80.06%<br>WER 102.25%</td>
                     </tr>
                     <tr>
-                        <td>3</td>
-                        <td>Base (Zero-shot)<br><code>Qwen/Qwen3-ASR-1.7B-hf</code></td>
-                        <td>Zero-shot Baseline</td>
-                        <td>CER 25.57%<br>WER 52.77%</td>
-                        <td>CER 76.24%<br>WER 100.56%</td>
+                        <td>4</td>
+                        <td><strong>Hellcat v2 (Participant)</strong><br><code>submissions/Hellcat_v2</code></td>
+                        <td>Whisper-large-v3-turbo (Full Fine-tuning, Zeroth+FLEURS+FSD50K, 무전 Bandpass 미적용)</td>
+                        <td>CER 16.09% (white) / 13.52% (mixed)<br>WER 34.83% (white) / 30.65% (mixed)</td>
+                        <td><strong>CER 79.74%</strong> / <strong>WER 103.93%</strong><br><span style="font-size: 0.85rem; color: var(--text-muted);">(NormCER 87.98%)</span></td>
                     </tr>
                     <tr style="background-color: #fef2f2;">
-                        <td>4</td>
+                        <td>5</td>
                         <td>Clean-only LoRA<br><code>tactical_qwen3_korean_clean</code></td>
                         <td>노이즈·필터 미적용 대조군<br><span style="font-size: 0.85rem; color: #991b1b;">(극한 소음에서 붕괴)</span></td>
                         <td>CER 21.14%<br>WER 40.96%</td>
@@ -544,6 +551,9 @@
             </table>
             <p style="margin-top: 12px; font-size: 0.92rem; color: var(--secondary);">
                 <strong>요약:</strong> 통제된 전술 노이즈(0dB)에서 Stage 1 LoRA가 Base 대비 <strong>CER -10.64%p, WER -21.44%p</strong>를 개선했으며, 실제 전장 오디오(Custom_WAV)에서는 Clean-only 대비 <strong>CER -36.84%p, WER -35.95%p</strong>의 붕괴 방어 효과를 입증함.
+            </p>
+            <p style="margin-top: 8px; font-size: 0.92rem; color: var(--secondary);">
+                <strong>참가자 모델 비교 인사이트:</strong> 참가자 모델(<code>Hellcat v2</code>)은 Whisper-large-v3-turbo 전체 미세조정과 추가 데이터(FLEURS, FSD50K)로 혼합 잡음(mixed 0dB CER 13.52%)에서 우수한 성능을 보였으나, 무전 대역 제한(Bandpass) 증강을 미적용해 실제 전장 오디오(Custom_WAV CER 79.74%, WER 103.93%)에서는 Bandpass+AWGN 전술 증강을 적용한 호스트 Stage 1 LoRA(CER 77.35%, WER 96.63%)가 더 높은 강건성을 유지함.
             </p>
 
             <!-- Track Separation Notice -->
