@@ -322,6 +322,26 @@
                     <p style="font-size: 0.95rem;"><code>notebooks/run_on_colab.ipynb</code>에서 학습·평가를 순차 실행하고 체크포인트를 Google Drive에 저장</p>
                 </div>
             </div>
+
+            <h3>모델 선정 배경 (Why Qwen3-ASR-1.7B &amp; 4-bit QLoRA?)</h3>
+            <p>본 프로젝트의 <code>Qwen/Qwen3-ASR-1.7B-hf</code>는 음성 인식(ASR) 기준에서 충분한 성능을 갖추면서도 효율적인 추론이 가능한 모델 규모로, 전장 환경의 물리적 제약을 고려해 선정했습니다.</p>
+            <div class="tech-grid">
+                <div class="tech-card">
+                    <span class="badge" style="background-color: #dbeafe; color: #1e40af;">제약 1</span>
+                    <h4 style="margin: 12px 0 8px 0; font-size: 1.05rem;">오프라인 단독 구동 필수</h4>
+                    <p style="margin: 0; font-size: 0.92rem; color: var(--secondary);">전장에서는 통신 재밍, 보안, 작전 환경의 제약으로 클라우드 서버에 의존할 수 없으므로 단말기 내부(On-device)에서 직접 추론해야 합니다.</p>
+                </div>
+                <div class="tech-card">
+                    <span class="badge" style="background-color: #fee2e2; color: #991b1b;">제약 2</span>
+                    <h4 style="margin: 12px 0 8px 0; font-size: 1.05rem;">메모리·전력·발열 제약</h4>
+                    <p style="margin: 0; font-size: 0.92rem; color: var(--secondary);">7B 이상 대형 모델은 4-bit 양자화 시에도 약 4~5GB 이상의 RAM을 점유해 장시간 연속 구동 시 배터리 소모와 발열이 심하고, 전술 지도·암호화 통신 등 다른 필수 시스템과 메모리를 공유하기 어렵습니다.</p>
+                </div>
+                <div class="tech-card">
+                    <span class="badge" style="background-color: #dcfce7; color: #166534;">실전 배치</span>
+                    <h4 style="margin: 12px 0 8px 0; font-size: 1.05rem;">야전 단말기 배치 현실성</h4>
+                    <p style="margin: 0; font-size: 0.92rem; color: var(--secondary);"><code>1.7B</code> 모델은 4-bit 양자화 기준 약 1GB 수준의 경량 메모리로 구동 가능하므로, 내구성과 저전력 중심으로 설계된 야전 무전기·러기드(Rugged) 전술 단말기에서의 실시간 배치에 가장 현실적인 선택입니다.</p>
+                </div>
+            </div>
         </section>
 
         <section id="task">
