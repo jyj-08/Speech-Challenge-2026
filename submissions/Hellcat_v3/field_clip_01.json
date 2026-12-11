@@ -1,0 +1,19 @@
+{
+ "mode": "custom",
+ "manifest": "field_clip_01 only (assets/audio/field_clip_01.wav + the clip_001 sentence of index.html)",
+ "scores": {
+  "wer": 0.8181818181818182,
+  "cer": 0.5227272727272727,
+  "normalized_cer": 0.6470588235294118
+ },
+ "samples": [
+  {
+   "index": 0,
+   "reference": "통제 01 공격준비 끝 그대들이 있기에 중대장이 항상 행복합니다 강호중대 파이팅",
+   "prediction": "독교에 대응하라 고객님께 기사들이 믿기에 준비가행을 항상 행복합니다 강호진제 화이팅",
+   "reference_no_space": "통제01공격준비끝그대들이있기에중대장이항상행복합니다강호중대파이팅",
+   "prediction_no_space": "독교에대응하라고객님께기사들이믿기에준비가행을항상행복합니다강호진제화이팅"
+  }
+ ],
+ "model": "hellcat-whisper-turbo-ko-tactical-v3"
+}
